@@ -523,6 +523,7 @@
     if (!tmpl) return [];
 
     const skipZero = options?.skipZero !== false;
+    const skipIraGoal = !!options?.skipIraGoal;
     const splitFormulas = !!options?.splitFormulas;
     const nowIso = new Date().toISOString();
     const { labelCol, amountCol } = tmpl;
@@ -545,6 +546,9 @@
       // Skip rows before any section or total/summary rows
       if (!section) continue;
       if (low === 'total' || low.startsWith('total ') || low === 'income remaining' || low === 'amount') {
+        continue;
+      }
+      if (skipIraGoal && section === 'savings' && low.startsWith('individual retirement account')) {
         continue;
       }
 

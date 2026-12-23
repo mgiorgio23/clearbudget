@@ -208,6 +208,22 @@
         }
       }
     }
+    if (!parsed.removedTemplateIraGoal) {
+      for (const key of Object.keys(parsed.months || {})) {
+        const list = parsed.months[key];
+        if (!Array.isArray(list)) continue;
+        const filtered = list.filter(it => !(
+          (it.type === 'contribution' || it.category === 'savings') &&
+          /^ira contributions$/i.test(String(it.name || '').trim())
+        ));
+        if (filtered.length !== list.length) {
+          parsed.months[key] = filtered;
+          changed = true;
+        }
+      }
+      parsed.removedTemplateIraGoal = true;
+      changed = true;
+    }
     if (changed) {
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed)); } catch {}
     }
@@ -962,6 +978,7 @@
         const sheet = importSession.sheets[sc.index];
         return acc + imp.extract503020Items(sheet, {
           skipZero: importSession.skipZero,
+          skipIraGoal: importSession.skipIraGoal,
           splitFormulas: importSession.splitFormulas,
         }, uid).length;
       }, 0);
@@ -977,6 +994,7 @@
         const sheet = importSession.sheets[sc.index];
         const items = imp.extract503020Items(sheet, {
           skipZero: importSession.skipZero,
+          skipIraGoal: importSession.skipIraGoal,
           splitFormulas: importSession.splitFormulas,
         }, uid);
         const inc = items.filter(x => x.type === 'income').reduce((a, b) => a + b.amount, 0);
@@ -1007,6 +1025,10 @@
           <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
             <input type="checkbox" ${importSession.skipZero ? 'checked' : ''} onchange="setTemplateOption('skipZero', this.checked)" />
             Skip $0 / empty rows
+          </label>
+          <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+            <input type="checkbox" ${importSession.skipIraGoal ? 'checked' : ''} onchange="setTemplateOption('skipIraGoal', this.checked)" />
+            Skip "IRA contributions" (savings goal) row
           </label>
           <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
             <input type="checkbox" ${importSession.splitFormulas ? 'checked' : ''} onchange="setTemplateOption('splitFormulas', this.checked)" />
@@ -1513,6 +1535,7 @@
           sheets: parsed.sheets,
           sheetConfigs,
           skipZero: true,
+          skipIraGoal: true,
           splitFormulas: false,
           mode: 'replace',
         };
@@ -1570,6 +1593,7 @@
       const sheet = importSession.sheets[sc.index];
       const items = imp.extract503020Items(sheet, {
         skipZero: importSession.skipZero,
+        skipIraGoal: importSession.skipIraGoal,
         splitFormulas: importSession.splitFormulas,
       }, uid);
       if (importSession.mode === 'replace') {

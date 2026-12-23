@@ -124,6 +124,7 @@ code {
 .mt-0\.5 { margin-top: 0.125rem; }
 
 .p-0 { padding: 0; }
+.p-1 { padding: 0.25rem; }
 .p-1\.5 { padding: 0.375rem; }
 .p-2 { padding: 0.5rem; }
 .p-2\.5 { padding: 0.625rem; }
@@ -133,12 +134,16 @@ code {
 .p-6 { padding: 1.5rem; }
 .p-8 { padding: 2rem; }
 
+.px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
 .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
 .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
 .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
 .px-3\.5 { padding-left: 0.875rem; padding-right: 0.875rem; }
 .px-4 { padding-left: 1rem; padding-right: 1rem; }
+.pl-5 { padding-left: 1.25rem; }
+.pr-1 { padding-right: 0.25rem; }
 
+.py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
 .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
 .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
 .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
@@ -147,8 +152,10 @@ code {
 .py-4 { padding-top: 1rem; padding-bottom: 1rem; }
 
 .pt-0\.5 { padding-top: 0.125rem; }
+.pt-1 { padding-top: 0.25rem; }
 .pt-1\.5 { padding-top: 0.375rem; }
 .pt-3 { padding-top: max(0.75rem, env(safe-area-inset-top)); }
+.pb-1\.5 { padding-bottom: 0.375rem; }
 .pb-2\.5 { padding-bottom: 0.625rem; }
 .pb-28 { padding-bottom: calc(7rem + env(safe-area-inset-bottom)); }
 
@@ -204,6 +211,7 @@ code {
 .divide-\[var\(--border\)\] > :not([hidden]) ~ :not([hidden]) { border-top-color: var(--border); }
 
 .rounded-sm { border-radius: 0.125rem; }
+.rounded-md { border-radius: 0.375rem; }
 .rounded-lg { border-radius: 0.5rem; }
 .rounded-xl { border-radius: 0.75rem; }
 .rounded-2xl { border-radius: 1rem; }

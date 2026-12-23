@@ -1,8 +1,9 @@
-const CACHE_NAME = 'clearbudget-pwa-v5';
+const CACHE_NAME = 'clearbudget-pwa-v6';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
+  './spreadsheet-import.js',
   './manifest.webmanifest',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',

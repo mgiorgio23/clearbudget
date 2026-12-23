@@ -79,6 +79,30 @@ code {
 .safe-pb { padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); }
 .tabular { font-variant-numeric: tabular-nums; }
 
+/* iOS-safe background scroll lock when a modal/sheet is open */
+html.modal-open {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+body.modal-open {
+  overflow: hidden;
+  position: fixed;
+  left: 0;
+  right: 0;
+  width: 100%;
+  overscroll-behavior: none;
+  touch-action: none;
+}
+#modal-root {
+  overscroll-behavior: contain;
+  touch-action: none;
+}
+#modal-body {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+}
+
 /* Layout */
 .hidden { display: none !important; }
 .flex { display: flex; }

@@ -264,6 +264,24 @@
   let expandedSubItems = new Set();
   let savingsChartMode = 'savings'; // 'savings' | 'contrib'
   let breakdownScope = 'all'; // 'all' | 'month'
+  let isScrollLocked = false;
+  let lockedScrollY = 0;
+
+  function setModalScrollLock(locked) {
+    if (locked && !isScrollLocked) {
+      lockedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+      isScrollLocked = true;
+      document.documentElement.classList.add('modal-open');
+      document.body.classList.add('modal-open');
+      document.body.style.top = `-${lockedScrollY}px`;
+    } else if (!locked && isScrollLocked) {
+      isScrollLocked = false;
+      document.documentElement.classList.remove('modal-open');
+      document.body.classList.remove('modal-open');
+      document.body.style.top = '';
+      window.scrollTo(0, lockedScrollY);
+    }
+  }
   let importSession = null; // { fileName, sheets, sheetIndex, mapping, defaultType, groupDuplicates, mode, targetMonth }
   let toastTimer = null;
 
@@ -814,13 +832,15 @@
 
     if (!activeModal) {
       root.classList.add('hidden');
+      setModalScrollLock(false);
       return;
     }
     root.classList.remove('hidden');
+    setModalScrollLock(true);
 
     if (activeModal === 'adjust') {
       const item = getMonthItems(selectedMonth).find(x => x.id === adjustingItemId);
-      if (!item) { activeModal = null; root.classList.add('hidden'); return; }
+      if (!item) { activeModal = null; root.classList.add('hidden'); setModalScrollLock(false); return; }
       const isAdd = adjustSign > 0;
       const steps = state.quickSteps || [10, 25, 50, 100];
       const hist = [...(item.history || [])].reverse();
@@ -1705,6 +1725,13 @@
     showToast('Reset complete');
     render();
   };
+
+  // Prevent iOS rubber-band dragging on the backdrop/header from scrolling the main page
+  document.getElementById('modal-root')?.addEventListener('touchmove', (e) => {
+    if (!e.target.closest('#modal-body')) {
+      e.preventDefault();
+    }
+  }, { passive: false });
 
   render();
 })();

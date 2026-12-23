@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -44,7 +44,7 @@
 
     <!-- Modal / Bottom Sheet -->
     <div id="modal-root" class="hidden fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center">
-      <div class="w-full max-w-xl bg-[var(--background)] border border-[var(--border)] rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden" style="max-height: 92vh;">
+      <div class="w-full max-w-xl bg-[var(--background)] border border-[var(--border)] rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden" style="max-height: 92dvh;">
         <div id="modal-header" class="flex items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border)] shrink-0"></div>
         <div id="modal-body" class="overflow-y-auto px-4 py-4 space-y-4 flex-1 safe-pb"></div>
       </div>
@@ -428,7 +428,7 @@
               </button>` : ''}
           </div>
 
-          <div class="flex items-center gap-1 rounded-lg bg-[var(--background)] border border-[var(--border)] px-2 focus-within:border-[#0f766e] shrink-0" style="width: 6.75rem;">
+          <div class="flex items-center gap-1 rounded-lg bg-[var(--background)] border border-[var(--border)] px-2 focus-within:border-[#0f766e] shrink-0" style="width: 7.25rem;">
             <span class="text-xs font-semibold text-[var(--muted-foreground)]">${esc(state.currencySymbol || '$')}</span>
             <input type="text" inputmode="decimal" value="${esc(amtText)}" placeholder="0.00"
               oninput="updateItemAmountLive('${item.id}', this.value)"
@@ -561,7 +561,7 @@
                       oninput="updateSubItemDescription('${item.id}', '${sub.id}', this.value)"
                       placeholder="Description"
                       class="flex-1 min-w-0 text-sm bg-transparent focus:outline-none truncate" />
-                    <div class="flex items-center gap-1 rounded-lg bg-[var(--background)] border border-[var(--border)] px-2 shrink-0" style="width: 5.5rem;">
+                    <div class="flex items-center gap-1 rounded-lg bg-[var(--background)] border border-[var(--border)] px-2 shrink-0" style="width: 6rem;">
                       <span class="text-xs text-[var(--muted-foreground)]">${esc(state.currencySymbol || '$')}</span>
                       <input type="text" inputmode="decimal" value="${esc(subAmtText)}" placeholder="0"
                         oninput="updateSubItemAmountLive('${item.id}', '${sub.id}', this.value)"
@@ -580,7 +580,7 @@
             <input id="new-sub-desc" type="text" placeholder="Description (e.g. Trader Joe's)"
               onkeydown="if(event.key==='Enter'){document.getElementById('new-sub-amt')?.focus();}"
               class="flex-1 min-w-0 px-2.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs focus:outline-none" />
-            <div class="flex items-center gap-1 rounded-xl bg-[var(--background)] border border-[var(--border)] px-2 shrink-0" style="width: 5.5rem;">
+            <div class="flex items-center gap-1 rounded-xl bg-[var(--background)] border border-[var(--border)] px-2 shrink-0" style="width: 6rem;">
               <span class="text-xs text-[var(--muted-foreground)]">${esc(state.currencySymbol || '$')}</span>
               <input id="new-sub-amt" type="text" inputmode="decimal" placeholder="0"
                 onkeydown="if(event.key==='Enter'){submitNewSubItem('${item.id}');}"

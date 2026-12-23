@@ -41,11 +41,19 @@ html, body {
   color: var(--foreground);
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
 }
 
 button, input, select, textarea {
   font-family: inherit;
   color: inherit;
+  touch-action: manipulation;
+}
+
+/* Prevent iOS Safari auto-zoom on focus (requires >= 16px computed font-size) */
+input, select, textarea {
+  font-size: 16px !important;
 }
 
 button {

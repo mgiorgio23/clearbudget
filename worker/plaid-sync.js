@@ -1,0 +1,351 @@
+/**
+ * ClearBudget — Plaid Sync Backend (Cloudflare Worker)
+ *
+ * Single-file ES module — paste directly into Cloudflare Workers Dashboard!
+ *
+ * Required KV Namespace Binding:
+ *   PLAID_KV   -> your Cloudflare KV namespace (stores access_token & sync cursor)
+ *
+ * Required Encrypted Secrets (Settings -> Variables and Secrets):
+ *   PLAID_CLIENT_ID  -> from Plaid Dashboard (Developers -> Keys)
+ *   PLAID_SECRET     -> from Plaid Dashboard (Production secret for Trial plan)
+ *   APP_PASSCODE     -> a strong random passcode you pick (only you know it)
+ *
+ * Optional Plaintext Variables:
+ *   ALLOWED_ORIGIN   -> defaults to "https://mgiorgio23.github.io"
+ *   PLAID_ENV        -> "production" (default) or "sandbox"
+ */
+
+const DEFAULT_ORIGIN = 'https://mgiorgio23.github.io';
+const KV_ITEM_KEY = 'active_item_v1';
+
+function plaidBaseUrl(env) {
+  const mode = String(env.PLAID_ENV || 'production').toLowerCase();
+  if (mode === 'sandbox') return 'https://sandbox.plaid.com';
+  return 'https://production.plaid.com';
+}
+
+function corsHeaders(request, env) {
+  const allowed = String(env.ALLOWED_ORIGIN || DEFAULT_ORIGIN).replace(/\/+$/, '');
+  const reqOrigin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
+  const allowOrigin = reqOrigin === allowed ? reqOrigin : allowed;
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '86400',
+    'Vary': 'Origin',
+  };
+}
+
+function jsonResponse(body, status, request, env) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+      ...corsHeaders(request, env),
+    },
+  });
+}
+
+function timingSafeEqualStr(a, b) {
+  const enc = new TextEncoder();
+  const ab = enc.encode(String(a || ''));
+  const bb = enc.encode(String(b || ''));
+  const len = Math.max(ab.length, bb.length);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (ab[i] || 0) ^ (bb[i] || 0);
+  }
+  return diff === 0;
+}
+
+function isAuthorized(request, env) {
+  const expected = env.APP_PASSCODE;
+  if (!expected || typeof expected !== 'string' || expected.length < 6) {
+    return false;
+  }
+  const auth = request.headers.get('Authorization') || '';
+  const match = auth.match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  return timingSafeEqualStr(match[1].trim(), expected);
+}
+
+async function plaidPost(env, path, payload) {
+  const url = `${plaidBaseUrl(env)}${path}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_id: env.PLAID_CLIENT_ID,
+      secret: env.PLAID_SECRET,
+      ...payload,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error_message || data.display_message || `Plaid HTTP ${res.status}`);
+    err.status = res.status;
+    err.plaidCode = data.error_code || null;
+    throw err;
+  }
+  return data;
+}
+
+function isTransferOrPayment(tx) {
+  const primary = String(tx.personal_finance_category?.primary || '').toUpperCase();
+  if (primary === 'TRANSFER_IN' || primary === 'TRANSFER_OUT' || primary === 'LOAN_PAYMENTS') {
+    return true;
+  }
+  const name = `${tx.name || ''} ${tx.merchant_name || ''}`.toUpperCase();
+  if (/\b(PAYMENT THANK YOU|AUTOMATIC PAYMENT|ONLINE PAYMENT|MOBILE PAYMENT|TRANSFER (TO|FROM)|CHASE CREDIT CRD|AUTOPAY)\b/.test(name)) {
+    return true;
+  }
+  return false;
+}
+
+function mapPlaidCategory(tx, isIncome) {
+  if (isIncome) return 'income';
+  const primary = String(tx.personal_finance_category?.primary || '').toUpperCase();
+  const detailed = String(tx.personal_finance_category?.detailed || '').toUpperCase();
+  const legacy = (Array.isArray(tx.category) ? tx.category.join(' ') : '').toLowerCase();
+
+  if (primary === 'FOOD_AND_DRINK') return 'food';
+  if (primary === 'RENT_AND_UTILITIES') {
+    if (/RENT|MORTGAGE/.test(detailed) || /rent|mortgage/.test(legacy)) return 'housing';
+    return 'bills';
+  }
+  if (primary === 'HOME_IMPROVEMENT') return 'housing';
+  if (primary === 'TRANSPORTATION' || primary === 'TRAVEL') return 'transport';
+  if (primary === 'ENTERTAINMENT' || primary === 'GENERAL_MERCHANDISE' || primary === 'PERSONAL_CARE') return 'fun';
+  if (primary === 'MEDICAL') return 'bills';
+  if (primary === 'GENERAL_SERVICES') return 'bills';
+  if (primary === 'LOAN_PAYMENTS') return 'bills';
+  if (primary === 'INCOME') return 'income';
+  if (/grocer|food|coffee|restaurant|dining/.test(legacy)) return 'food';
+  if (/rent|mortgage/.test(legacy)) return 'housing';
+  if (/gas|uber|lyft|transit|travel|air|parking/.test(legacy)) return 'transport';
+  return 'other';
+}
+
+function normalizeTransaction(tx) {
+  // Plaid convention: positive = outflow (expense), negative = inflow (income/refund)
+  const rawAmt = Number(tx.amount) || 0;
+  const isIncome = rawAmt < 0;
+  const date = String(tx.authorized_date || tx.date || '').slice(0, 10);
+  const month = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(0, 7) : null;
+  const name = String(tx.merchant_name || tx.name || 'Transaction').trim();
+  const isTransfer = isTransferOrPayment(tx);
+  const category = mapPlaidCategory(tx, isIncome);
+  return {
+    transaction_id: tx.transaction_id,
+    date,
+    month,
+    name,
+    original_name: tx.name || name,
+    amount: Math.round(Math.abs(rawAmt) * 100) / 100,
+    type: isIncome ? 'income' : 'expense',
+    category,
+    pending: !!tx.pending,
+    is_transfer: isTransfer,
+    account_id: tx.account_id || null,
+  };
+}
+
+function validateRedirectUri(raw, env) {
+  if (!raw || typeof raw !== 'string') return undefined;
+  try {
+    const allowed = new URL(String(env.ALLOWED_ORIGIN || DEFAULT_ORIGIN));
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' && parsed.origin === allowed.origin) {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (!env.PLAID_CLIENT_ID || !env.PLAID_SECRET || !env.APP_PASSCODE || !env.PLAID_KV) {
+      return jsonResponse(
+        { error: 'Worker missing configuration. Check PLAID_CLIENT_ID, PLAID_SECRET, APP_PASSCODE secrets and PLAID_KV binding.' },
+        500, request, env
+      );
+    }
+
+    if (!isAuthorized(request, env)) {
+      return jsonResponse({ error: 'Unauthorized — check your App Passcode in ClearBudget Settings.' }, 401, request, env);
+    }
+
+    try {
+      // GET /health — check connection & status
+      if (path === '/health' && request.method === 'GET') {
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        return jsonResponse({
+          ok: true,
+          env: String(env.PLAID_ENV || 'production').toLowerCase(),
+          linked: !!(stored && stored.access_token),
+          institution: stored?.institution_name || null,
+          last_sync: stored?.last_sync || null,
+        }, 200, request, env);
+      }
+
+      // POST /link-token — creates a Plaid Link token (supports update mode to avoid burning Trial slots)
+      if (path === '/link-token' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        const redirectUri = validateRedirectUri(body.redirect_uri, env);
+
+        const payload = {
+          user: { client_user_id: 'clearbudget-owner' },
+          client_name: 'ClearBudget',
+          country_codes: ['US'],
+          language: 'en',
+        };
+        if (redirectUri) payload.redirect_uri = redirectUri;
+
+        if (body.update && stored?.access_token) {
+          payload.access_token = stored.access_token;
+        } else {
+          payload.products = ['transactions'];
+        }
+
+        const data = await plaidPost(env, '/link/token/create', payload);
+        return jsonResponse({ link_token: data.link_token, expiration: data.expiration }, 200, request, env);
+      }
+
+      // POST /exchange — exchanges public_token once and saves access_token safely in KV
+      if (path === '/exchange' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        if (!body.public_token) {
+          return jsonResponse({ error: 'Missing public_token' }, 400, request, env);
+        }
+        const existing = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        if (existing?.access_token && !body.force_replace) {
+          return jsonResponse(
+            {
+              error: 'An account is already linked. Use Re-verify (Update mode) to avoid using an extra Plaid Trial Item slot.',
+              already_linked: true,
+            },
+            409, request, env
+          );
+        }
+        const exchanged = await plaidPost(env, '/item/public_token/exchange', {
+          public_token: body.public_token,
+        });
+        await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify({
+          access_token: exchanged.access_token,
+          item_id: exchanged.item_id,
+          institution_name: body.institution_name || 'Connected Bank',
+          cursor: null,
+          linked_at: new Date().toISOString(),
+          last_sync: null,
+        }));
+        return jsonResponse({
+          ok: true,
+          institution: body.institution_name || 'Connected Bank',
+        }, 200, request, env);
+      }
+
+      // POST /sync — pulls new transactions via /transactions/sync (paginated)
+      if (path === '/sync' && request.method === 'POST') {
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        if (!stored?.access_token) {
+          return jsonResponse({ error: 'No bank account linked yet. Tap Connect Chase first.' }, 400, request, env);
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const includePending = !!body.include_pending;
+        let cursor = body.full_resync ? null : (stored.cursor || null);
+
+        let added = [];
+        let modified = [];
+        let removedIds = [];
+        let accounts = [];
+        let hasMore = true;
+        let attempts = 0;
+
+        while (hasMore && attempts < 10) {
+          attempts++;
+          try {
+            const reqPayload = {
+              access_token: stored.access_token,
+              count: 250,
+            };
+            if (cursor) reqPayload.cursor = cursor;
+            const page = await plaidPost(env, '/transactions/sync', reqPayload);
+            if (Array.isArray(page.accounts) && page.accounts.length > 0) {
+              accounts = page.accounts.map(a => ({
+                account_id: a.account_id,
+                name: a.name,
+                mask: a.mask || null,
+                type: a.type,
+                subtype: a.subtype,
+              }));
+            }
+            added.push(...(page.added || []));
+            modified.push(...(page.modified || []));
+            removedIds.push(...(page.removed || []).map(r => r.transaction_id));
+            cursor = page.next_cursor;
+            hasMore = !!page.has_more;
+          } catch (err) {
+            if (err.plaidCode === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION' && attempts < 3) {
+              added = [];
+              modified = [];
+              removedIds = [];
+              cursor = body.full_resync ? null : (stored.cursor || null);
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        stored.cursor = cursor;
+        stored.last_sync = new Date().toISOString();
+        await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify(stored));
+
+        const normalized = [...added, ...modified]
+          .filter(tx => includePending || !tx.pending)
+          .map(normalizeTransaction)
+          .filter(tx => tx.month);
+
+        return jsonResponse({
+          ok: true,
+          institution: stored.institution_name || 'Connected Bank',
+          accounts,
+          transactions: normalized,
+          removed_ids: removedIds,
+          last_sync: stored.last_sync,
+        }, 200, request, env);
+      }
+
+      // POST /reset-cursor — lets you re-pull transaction history without consuming a new Item slot
+      if (path === '/reset-cursor' && request.method === 'POST') {
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        if (!stored?.access_token) {
+          return jsonResponse({ error: 'No bank account linked yet.' }, 400, request, env);
+        }
+        stored.cursor = null;
+        await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify(stored));
+        return jsonResponse({ ok: true }, 200, request, env);
+      }
+
+      return jsonResponse({ error: 'Not found' }, 404, request, env);
+    } catch (err) {
+      return jsonResponse({
+        error: err.message || 'Server error',
+        plaid_code: err.plaidCode || null,
+      }, err.status && err.status >= 400 && err.status < 600 ? err.status : 500, request, env);
+    }
+  },
+};

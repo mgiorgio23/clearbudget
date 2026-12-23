@@ -14,6 +14,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./styles.css" />
   <script src="./spreadsheet-import.js" defer></script>
+  <script src="./plaid-client.js" defer></script>
 </head>
 <body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
   <div id="app" class="max-w-xl mx-auto min-h-full relative pb-28">
@@ -283,6 +284,39 @@
     }
   }
   let importSession = null; // { fileName, sheets, sheetIndex, mapping, defaultType, groupDuplicates, mode, targetMonth }
+  const PLAID_CFG_KEY = 'clearbudget_plaid_cfg_v1';
+  let plaidCfg = loadPlaidCfg();
+  let plaidStatus = null; // { ok, env, linked, institution, last_sync }
+  let plaidBusy = false;
+  let plaidSyncSession = null; // { transactions, includeTransfers, groupByCategory, institution }
+
+  function loadPlaidCfg() {
+    try {
+      const raw = localStorage.getItem(PLAID_CFG_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') {
+          return {
+            workerUrl: String(p.workerUrl || ''),
+            passcode: String(p.passcode || ''),
+            syncedIds: Array.isArray(p.syncedIds) ? p.syncedIds : [],
+            includePending: !!p.includePending,
+          };
+        }
+      }
+    } catch {}
+    return { workerUrl: '', passcode: '', syncedIds: [], includePending: false };
+  }
+
+  function savePlaidCfg() {
+    try {
+      // Cap stored dedupe IDs to last 5000 transactions to keep localStorage tiny
+      if (plaidCfg.syncedIds.length > 5000) {
+        plaidCfg.syncedIds = plaidCfg.syncedIds.slice(-5000);
+      }
+      localStorage.setItem(PLAID_CFG_KEY, JSON.stringify(plaidCfg));
+    } catch {}
+  }
   let toastTimer = null;
 
   function showToast(msg) {
@@ -1193,6 +1227,62 @@
         <button onclick="confirmSpreadsheetImport()" ${previewItems.length === 0 ? 'disabled' : ''} class="w-full py-3 rounded-2xl text-white font-bold text-sm disabled:opacity-40" style="background: var(--cb-accent);">
           ${importSession.mode === 'replace' ? 'Replace & Import' : 'Import'} ${previewItems.length} Item${previewItems.length === 1 ? '' : 's'}
         </button>`;
+    } else if (activeModal === 'plaidSyncReview' && plaidSyncSession) {
+      const allTx = plaidSyncSession.transactions || [];
+      const syncedSet = new Set(plaidCfg.syncedIds || []);
+      const fresh = allTx.filter(t => !syncedSet.has(t.transaction_id));
+      const skippedTransfers = fresh.filter(t => t.is_transfer);
+      const activeTx = plaidSyncSession.includeTransfers ? fresh : fresh.filter(t => !t.is_transfer);
+      const incTotal = activeTx.filter(t => t.type === 'income').reduce((a, t) => a + t.amount, 0);
+      const expTotal = activeTx.filter(t => t.type === 'expense').reduce((a, t) => a + t.amount, 0);
+      const monthsTouched = [...new Set(activeTx.map(t => t.month))].sort();
+
+      hdr.innerHTML = `
+        <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Close</button>
+        <span class="font-bold text-sm truncate">Sync ${esc(plaidSyncSession.institution || 'Chase')}</span>
+        <button onclick="confirmPlaidImport()" ${activeTx.length === 0 ? 'disabled' : ''} class="px-3 py-1.5 rounded-full text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">
+          Import (${activeTx.length})
+        </button>`;
+
+      body.innerHTML = `
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3 space-y-2">
+          <div class="flex items-center justify-between text-xs font-semibold tabular">
+            <span>${activeTx.length} new transaction${activeTx.length === 1 ? '' : 's'}</span>
+            <span>
+              <span style="color:var(--cb-income);">+${formatMoney(incTotal)}</span>
+              <span class="text-[var(--muted-foreground)]"> · </span>
+              <span style="color:var(--cb-expense);">−${formatMoney(expTotal)}</span>
+            </span>
+          </div>
+          ${monthsTouched.length > 0 ? `<div class="text-xs text-[var(--muted-foreground)]">Months: ${monthsTouched.map(formatMonthShort).join(', ')}</div>` : ''}
+          ${skippedTransfers.length > 0 ? `
+            <label class="flex items-center gap-2 text-xs font-medium cursor-pointer pt-1">
+              <input type="checkbox" ${plaidSyncSession.includeTransfers ? 'checked' : ''} onchange="setPlaidSyncOpt('includeTransfers', this.checked)" />
+              Include ${skippedTransfers.length} credit card payment / transfer${skippedTransfers.length === 1 ? '' : 's'}
+            </label>` : ''}
+          <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+            <input type="checkbox" ${plaidSyncSession.groupByCategory ? 'checked' : ''} onchange="setPlaidSyncOpt('groupByCategory', this.checked)" />
+            Group into category rows as sub-items
+          </label>
+        </div>
+
+        ${activeTx.length === 0
+          ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center text-sm text-[var(--muted-foreground)]">You're all caught up—no new transactions to import!</div>`
+          : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">
+              ${activeTx.slice(0, 12).map(tx => `
+                <div class="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div class="min-w-0">
+                    <div class="font-semibold truncate">${esc(tx.name)}</div>
+                    <div class="text-[var(--muted-foreground)]">${esc(tx.date)} · ${esc((CAT_MAP[tx.category] || CAT_MAP.other).name)}</div>
+                  </div>
+                  <span class="font-bold tabular shrink-0" style="color:${tx.type === 'income' ? 'var(--cb-income)' : 'var(--cb-expense)'};">${tx.type === 'income' ? '+' : '−'}${formatMoney(tx.amount)}</span>
+                </div>`).join('')}
+              ${activeTx.length > 12 ? `<div class="px-3 py-2 text-xs text-center text-[var(--muted-foreground)]">+ ${activeTx.length - 12} more transaction${activeTx.length - 12 === 1 ? '' : 's'}</div>` : ''}
+            </div>`}
+
+        <button onclick="confirmPlaidImport()" ${activeTx.length === 0 ? 'disabled' : ''} class="w-full py-3 rounded-2xl text-white font-bold text-sm disabled:opacity-40" style="background: var(--cb-accent);">
+          Import ${activeTx.length} Transaction${activeTx.length === 1 ? '' : 's'}
+        </button>`;
     } else if (activeModal === 'settings') {
       hdr.innerHTML = `
         <span class="w-10"></span>
@@ -1207,6 +1297,29 @@
         </div>
 
           <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Chase Sync (Plaid)</span>
+            ${plaidStatus?.linked ? `<span class="text-xs font-semibold" style="color: var(--cb-income);">● ${esc(plaidStatus.institution || 'Linked')}</span>` : ''}
+          </div>
+          <p class="text-xs text-[var(--muted-foreground)]">Connects via your private Cloudflare Worker—your Chase password and Plaid secrets never touch this app or GitHub.</p>
+          <input id="plaid-worker-url" type="url" value="${esc(plaidCfg.workerUrl)}" placeholder="https://clearbudget-plaid.you.workers.dev"
+            class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+          <input id="plaid-passcode" type="password" value="${esc(plaidCfg.passcode)}" placeholder="App Passcode"
+            class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+          <div class="grid grid-cols-2 gap-2">
+            <button onclick="saveAndTestPlaid()" ${plaidBusy ? 'disabled' : ''} class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">Save & Test</button>
+            ${plaidStatus?.linked
+              ? `<button onclick="runPlaidSync(false)" ${plaidBusy ? 'disabled' : ''} class="py-2 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${plaidBusy ? 'Syncing…' : 'Sync Chase'}</button>`
+              : `<button onclick="startPlaidConnect(false)" ${plaidBusy ? 'disabled' : ''} class="py-2 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${plaidBusy ? 'Opening…' : 'Connect Chase'}</button>`}
+          </div>
+          ${plaidStatus?.linked ? `
+            <div class="flex items-center justify-between gap-2 pt-1 text-xs">
+              <button onclick="startPlaidConnect(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-verify Chase (Update)</button>
+              <button onclick="runPlaidSync(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-sync History</button>
+            </div>` : ''}
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
           <div class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Import Spreadsheet</div>
           <label class="w-full py-2.5 px-3 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer" style="background: var(--cb-accent);">
             Upload Excel (.xlsx) or CSV
@@ -1684,6 +1797,180 @@
     showToast(`Imported ${items.length} item${items.length === 1 ? '' : 's'}`);
     render();
   };
+
+  function readPlaidInputs() {
+    const uEl = document.getElementById('plaid-worker-url');
+    const pEl = document.getElementById('plaid-passcode');
+    if (uEl) plaidCfg.workerUrl = uEl.value.trim();
+    if (pEl) plaidCfg.passcode = pEl.value.trim();
+    savePlaidCfg();
+  }
+
+  window.saveAndTestPlaid = async () => {
+    readPlaidInputs();
+    if (!window.ClearBudgetPlaid) { showToast('Plaid client still loading'); return; }
+    plaidBusy = true;
+    renderModal();
+    try {
+      const status = await window.ClearBudgetPlaid.checkHealth(plaidCfg);
+      plaidStatus = status;
+      showToast(status.linked ? `Connected: ${status.institution}` : 'Worker OK — ready to connect');
+    } catch (err) {
+      plaidStatus = null;
+      alert(err.message || 'Could not reach Worker');
+    } finally {
+      plaidBusy = false;
+      renderModal();
+    }
+  };
+
+  window.startPlaidConnect = async (isUpdate) => {
+    readPlaidInputs();
+    if (!window.ClearBudgetPlaid) { showToast('Plaid client still loading'); return; }
+    plaidBusy = true;
+    renderModal();
+    try {
+      await window.ClearBudgetPlaid.openPlaidLink(plaidCfg, {
+        update: !!isUpdate,
+        onSuccess: async (metadata) => {
+          plaidBusy = false;
+          try {
+            plaidStatus = await window.ClearBudgetPlaid.checkHealth(plaidCfg);
+          } catch {
+            plaidStatus = { ok: true, linked: true, institution: metadata?.institution?.name || 'Chase' };
+          }
+          showToast(isUpdate ? 'Chase re-verified!' : 'Chase connected!');
+          renderModal();
+        },
+        onExit: (err) => {
+          plaidBusy = false;
+          if (err) alert(err.message || 'Connection cancelled');
+          renderModal();
+        },
+      });
+    } catch (err) {
+      plaidBusy = false;
+      alert(err.message || 'Could not open Plaid Link');
+      renderModal();
+    }
+  };
+
+  window.runPlaidSync = async (fullResync) => {
+    readPlaidInputs();
+    if (!window.ClearBudgetPlaid) { showToast('Plaid client still loading'); return; }
+    if (fullResync && !confirm('Re-sync full transaction history from Chase? Already-imported transactions are still skipped automatically.')) return;
+    plaidBusy = true;
+    renderModal();
+    try {
+      const res = await window.ClearBudgetPlaid.syncTransactions(plaidCfg, {
+        fullResync: !!fullResync,
+        includePending: !!plaidCfg.includePending,
+      });
+      plaidStatus = { ok: true, linked: true, institution: res.institution, last_sync: res.last_sync };
+      plaidSyncSession = {
+        institution: res.institution || 'Chase',
+        transactions: Array.isArray(res.transactions) ? res.transactions : [],
+        includeTransfers: false,
+        groupByCategory: true,
+      };
+      activeModal = 'plaidSyncReview';
+    } catch (err) {
+      alert(err.message || 'Sync failed');
+    } finally {
+      plaidBusy = false;
+      renderModal();
+    }
+  };
+
+  window.setPlaidSyncOpt = (key, val) => {
+    if (!plaidSyncSession) return;
+    plaidSyncSession[key] = val;
+    renderModal();
+  };
+
+  window.confirmPlaidImport = () => {
+    if (!plaidSyncSession) return;
+    const syncedSet = new Set(plaidCfg.syncedIds || []);
+    const fresh = (plaidSyncSession.transactions || []).filter(t => !syncedSet.has(t.transaction_id));
+    const chosen = plaidSyncSession.includeTransfers ? fresh : fresh.filter(t => !t.is_transfer);
+
+    let latestMonth = null;
+    for (const tx of chosen) {
+      if (!tx.month) continue;
+      if (!latestMonth || tx.month > latestMonth) latestMonth = tx.month;
+      const list = ensureMonth(tx.month);
+      const catMeta = CAT_MAP[tx.category] || CAT_MAP.other;
+      const shortDate = tx.date && tx.date.length >= 10 ? tx.date.slice(5) : (tx.date || '');
+      const desc = shortDate ? `${tx.name} (${shortDate})` : tx.name;
+
+      if (plaidSyncSession.groupByCategory) {
+        let parent = list.find(it => it.type === tx.type && it.category === tx.category);
+        if (!parent) {
+          parent = {
+            id: uid(),
+            name: tx.type === 'income' ? 'Income' : catMeta.name,
+            type: tx.type,
+            category: tx.category,
+            amount: 0,
+            history: [],
+            subItems: [],
+          };
+          list.push(parent);
+        }
+        if (!Array.isArray(parent.subItems)) parent.subItems = [];
+        parent.subItems.push({ id: uid(), description: desc, amount: tx.amount, at: new Date().toISOString() });
+        parent.amount = round2((Number(parent.amount) || 0) + tx.amount);
+      } else {
+        list.push({
+          id: uid(),
+          name: tx.name,
+          type: tx.type,
+          category: tx.category,
+          amount: tx.amount,
+          history: [],
+          subItems: [{ id: uid(), description: tx.date, amount: tx.amount, at: new Date().toISOString() }],
+        });
+      }
+      syncedSet.add(tx.transaction_id);
+    }
+
+    // Also record skipped transfers so we don't keep nagging on future syncs
+    for (const tx of fresh) syncedSet.add(tx.transaction_id);
+    plaidCfg.syncedIds = [...syncedSet];
+    savePlaidCfg();
+
+    if (latestMonth) selectedMonth = latestMonth;
+    currentTab = 'budget';
+    plaidSyncSession = null;
+    activeModal = null;
+    saveState();
+    showToast(`Imported ${chosen.length} transaction${chosen.length === 1 ? '' : 's'}`);
+    render();
+  };
+
+  // Auto-resume Chase OAuth redirect back to ClearBudget
+  if (window.ClearBudgetPlaid && window.ClearBudgetPlaid.hasOAuthRedirect()) {
+    const redirectUri = window.location.href;
+    setTimeout(() => {
+      window.ClearBudgetPlaid.openPlaidLink(plaidCfg, {
+        receivedRedirectUri: redirectUri,
+        onSuccess: async () => {
+          window.ClearBudgetPlaid.clearOAuthParams();
+          try { plaidStatus = await window.ClearBudgetPlaid.checkHealth(plaidCfg); } catch {}
+          showToast('Chase connected!');
+          activeModal = 'settings';
+          render();
+        },
+        onExit: (err) => {
+          window.ClearBudgetPlaid.clearOAuthParams();
+          if (err) alert(err.message || 'OAuth connection cancelled');
+        },
+      }).catch(err => {
+        window.ClearBudgetPlaid.clearOAuthParams();
+        alert(err.message || 'Could not finish Chase sign-in');
+      });
+    }, 250);
+  }
 
   window.exportData = () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });

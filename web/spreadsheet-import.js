@@ -438,7 +438,7 @@
     if (low.startsWith('out-of-pocket medical')) return 'Medical costs';
     if (low.startsWith('electricity and natural gas')) return 'Electricity & gas';
     if (low.startsWith('sanitation/garbage')) return 'Trash / Sanitation';
-    if (low.startsWith('groceries, toiletries')) return 'Groceries & essentials';
+    if (low.startsWith('groceries, toiletries')) return 'Groceries';
     if (low.startsWith('parking and registration')) return 'Parking & registration';
     if (low.startsWith('car maintenance')) return 'Car maintenance';
     if (low.startsWith('public transportation')) return 'Public transit';

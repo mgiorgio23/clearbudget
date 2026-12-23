@@ -49,6 +49,8 @@ button, input, select, textarea {
   font-family: inherit;
   color: inherit;
   touch-action: manipulation;
+  border: 0;
+  background: transparent;
 }
 
 /* Prevent iOS Safari auto-zoom on focus (requires >= 16px computed font-size) */
@@ -110,6 +112,7 @@ code {
 .overflow-hidden { overflow: hidden; }
 .overflow-x-auto { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .overflow-y-auto { overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.whitespace-nowrap { white-space: nowrap; }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Sizing */

@@ -1,4 +1,8 @@
-/* ClearBudget Spreadsheet Importer — Zero-dependency pure JS (.xlsx, .csv, .tsv) */
+/* ClearBudget Spreadsheet Importer — Zero-dependency pure JS (.xlsx, .csv, .tsv)
+ * Supports both:
+ *  1. Multi-sheet 50/30/20 monthly budget workbooks (each sheet = one month)
+ *  2. Generic single-sheet Excel/CSV tables with column mapping
+ */
 (function (global) {
   'use strict';
 
@@ -24,6 +28,10 @@
   function readUint16LE(view, off) { return view.getUint16(off, true); }
   function readUint32LE(view, off) { return view.getUint32(off, true); }
 
+  function round2(n) {
+    return Math.round(n * 100) / 100;
+  }
+
   async function inflateRaw(compressedBytes) {
     if (typeof DecompressionStream === 'undefined') {
       throw new ImportUserError(
@@ -38,7 +46,6 @@
 
   function parseZipDirectory(bytes) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    // Find End of Central Directory (PK\x05\x06) scanning backwards
     const minPos = Math.max(0, bytes.length - 65557);
     let eocd = -1;
     for (let i = bytes.length - 22; i >= minPos; i--) {
@@ -122,7 +129,6 @@
   function normalizeZipPath(target) {
     let p = String(target || '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (!p.startsWith('xl/')) p = 'xl/' + p.replace(/^\.\//, '');
-    // Collapse any ../
     const parts = [];
     for (const seg of p.split('/')) {
       if (seg === '..') parts.pop();
@@ -132,15 +138,13 @@
   }
 
   function extractTextFromRichNode(node) {
-    const ts = byLocalName(node, 't');
-    return ts.map(t => t.textContent || '').join('');
+    return byLocalName(node, 't').map(t => t.textContent || '').join('');
   }
 
   async function parseXLSX(arrayBuffer) {
     const bytes = new Uint8Array(arrayBuffer);
     const entries = parseZipDirectory(bytes);
 
-    // Detect Apple Numbers bundle mistakenly saved/selected with .xlsx check
     for (const name of entries.keys()) {
       if (name.startsWith('Index/Tables/') || name === 'Index/Document.iwa') {
         throw new ImportUserError(
@@ -149,7 +153,6 @@
       }
     }
 
-    // Shared strings table (optional)
     const sharedStrings = [];
     const sstEntry = entries.get('xl/sharedStrings.xml');
     if (sstEntry) {
@@ -160,7 +163,6 @@
       }
     }
 
-    // Workbook relationships
     const relsMap = new Map();
     const relsEntry = entries.get('xl/_rels/workbook.xml.rels');
     if (relsEntry) {
@@ -173,7 +175,6 @@
       }
     }
 
-    // Sheet list
     const sheetDefs = [];
     const wbEntry = entries.get('xl/workbook.xml');
     if (wbEntry) {
@@ -183,13 +184,10 @@
         const name = s.getAttribute('name') || 'Sheet';
         const rId = s.getAttribute('r:id') || s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
         const path = (rId && relsMap.get(rId)) || null;
-        if (path && entries.has(path)) {
-          sheetDefs.push({ name, path });
-        }
+        if (path && entries.has(path)) sheetDefs.push({ name, path });
       }
     }
 
-    // Fallback: scan xl/worksheets/sheet*.xml
     if (sheetDefs.length === 0) {
       const wsPaths = [...entries.keys()]
         .filter(n => /^xl\/worksheets\/sheet\d+\.xml$/i.test(n))
@@ -209,12 +207,14 @@
       const doc = parseXml(xml);
       const rowNodes = byLocalName(doc, 'row');
       const rows = [];
+      const formulas = [];
       let maxCols = 0;
 
       for (const rNode of rowNodes) {
         const cellNodes = byLocalName(rNode, 'c');
         if (cellNodes.length === 0) continue;
         const rowArr = [];
+        const fArr = [];
         let cursor = 0;
         for (const cNode of cellNodes) {
           const ref = cNode.getAttribute('r');
@@ -226,6 +226,9 @@
           cursor = colIdx + 1;
 
           const type = cNode.getAttribute('t') || '';
+          const fNode = byLocalName(cNode, 'f')[0];
+          const formula = fNode ? String(fNode.textContent || '').trim() : '';
+
           let value = '';
           if (type === 's') {
             const vNode = byLocalName(cNode, 'v')[0];
@@ -242,20 +245,24 @@
             value = vNode ? (vNode.textContent || '') : '';
           }
           rowArr[colIdx] = String(value).trim();
+          fArr[colIdx] = formula;
           if (colIdx + 1 > maxCols) maxCols = colIdx + 1;
         }
-        // Normalize sparse holes to ''
         for (let c = 0; c < rowArr.length; c++) {
           if (rowArr[c] === undefined) rowArr[c] = '';
+          if (fArr[c] === undefined) fArr[c] = '';
         }
-        if (rowArr.some(v => v !== '')) rows.push(rowArr);
+        if (rowArr.some(v => v !== '') || fArr.some(v => v !== '')) {
+          rows.push(rowArr);
+          formulas.push(fArr);
+        }
       }
 
-      // Pad rows to uniform width
-      for (const r of rows) {
-        while (r.length < maxCols) r.push('');
+      for (let i = 0; i < rows.length; i++) {
+        while (rows[i].length < maxCols) rows[i].push('');
+        while (formulas[i].length < maxCols) formulas[i].push('');
       }
-      if (rows.length > 0) sheets.push({ name: def.name, rows });
+      if (rows.length > 0) sheets.push({ name: def.name, rows, formulas });
     }
 
     if (sheets.length === 0) {
@@ -282,9 +289,7 @@
 
   function parseCSV(rawText) {
     const text = String(rawText || '').replace(/^\uFEFF/, '');
-    if (!text.trim()) {
-      throw new ImportUserError('This CSV file is empty.');
-    }
+    if (!text.trim()) throw new ImportUserError('This CSV file is empty.');
     const delim = detectDelimiter(text);
     const rows = [];
     let row = [];
@@ -295,34 +300,21 @@
       const ch = text[i];
       const next = text[i + 1];
       if (inQuotes) {
-        if (ch === '"' && next === '"') {
-          field += '"';
-          i++;
-        } else if (ch === '"') {
-          inQuotes = false;
-        } else {
-          field += ch;
-        }
+        if (ch === '"' && next === '"') { field += '"'; i++; }
+        else if (ch === '"') { inQuotes = false; }
+        else { field += ch; }
       } else {
-        if (ch === '"') {
-          inQuotes = true;
-        } else if (ch === delim) {
-          row.push(field.trim());
-          field = '';
-        } else if (ch === '\r' && next === '\n') {
+        if (ch === '"') { inQuotes = true; }
+        else if (ch === delim) { row.push(field.trim()); field = ''; }
+        else if (ch === '\r' && next === '\n') {
           row.push(field.trim());
           if (row.some(v => v !== '')) rows.push(row);
-          row = [];
-          field = '';
-          i++;
+          row = []; field = ''; i++;
         } else if (ch === '\n' || ch === '\r') {
           row.push(field.trim());
           if (row.some(v => v !== '')) rows.push(row);
-          row = [];
-          field = '';
-        } else {
-          field += ch;
-        }
+          row = []; field = '';
+        } else { field += ch; }
       }
     }
     if (field.length > 0 || row.length > 0) {
@@ -331,13 +323,12 @@
     }
 
     const maxCols = rows.reduce((m, r) => Math.max(m, r.length), 0);
-    for (const r of rows) {
+    const formulas = rows.map(r => {
       while (r.length < maxCols) r.push('');
-    }
-    if (rows.length === 0) {
-      throw new ImportUserError('No rows were found in this CSV file.');
-    }
-    return { format: 'csv', sheets: [{ name: 'Sheet 1', rows }] };
+      return new Array(maxCols).fill('');
+    });
+    if (rows.length === 0) throw new ImportUserError('No rows were found in this CSV file.');
+    return { format: 'csv', sheets: [{ name: 'Sheet 1', rows, formulas }] };
   }
 
   async function parseSpreadsheetFile(file) {
@@ -353,14 +344,12 @@
     const ab = await file.arrayBuffer();
     const bytes = new Uint8Array(ab);
 
-    // Legacy OLE2 .xls binary file
     if (hasMagic(bytes, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])) {
       throw new ImportUserError(
         'Legacy Excel (.xls) format is not supported. Save or export it as .xlsx or .csv and upload that file here.'
       );
     }
 
-    // ZIP signature -> .xlsx (or misnamed .numbers)
     if (hasMagic(bytes, [0x50, 0x4B, 0x03, 0x04])) {
       return parseXLSX(ab);
     }
@@ -376,16 +365,9 @@
     let s = String(raw ?? '').trim();
     if (!s) return NaN;
     let negative = false;
-    // Accounting format: ($123.45) or (123.45)
-    if (/^\(.*\)$/.test(s)) {
-      negative = true;
-      s = s.slice(1, -1);
-    }
-    // Unicode minus sign
+    if (/^\(.*\)$/.test(s)) { negative = true; s = s.slice(1, -1); }
     s = s.replace(/[−–—]/g, '-');
-    // Remove currency symbols and spaces
     s = s.replace(/[$€£¥\s]/g, '').replace(/CA|AU|US/gi, '');
-    // Handle European decimal comma (e.g. 1.234,56 or 45,50)
     if (/^\-?\d{1,3}(\.\d{3})*,\d{1,2}$/.test(s)) {
       s = s.replace(/\./g, '').replace(',', '.');
     } else if (/^\-?\d+,\d{1,2}$/.test(s)) {
@@ -395,10 +377,214 @@
     }
     const n = parseFloat(s);
     if (!Number.isFinite(n)) return NaN;
-    const val = negative ? -Math.abs(n) : n;
-    return Math.round(val * 100) / 100;
+    return round2(negative ? -Math.abs(n) : n);
   }
 
+  // ---- Month name parsing ("May 26", "December 26", "Jan 2026", "2026-05", etc.) ----
+  const MONTH_NAMES = {
+    jan: 1, january: 1,
+    feb: 2, february: 2,
+    mar: 3, march: 3,
+    apr: 4, april: 4,
+    may: 5,
+    jun: 6, june: 6,
+    jul: 7, july: 7,
+    aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9,
+    oct: 10, october: 10,
+    nov: 11, november: 11,
+    dec: 12, december: 12,
+  };
+
+  function parseMonthFromSheetName(sheetName, fallbackYear) {
+    const s = String(sheetName || '').trim();
+    if (!s) return null;
+
+    // YYYY-MM or YYYY/MM
+    let m = s.match(/\b(20\d{2})[-/\s](\d{1,2})\b/);
+    if (m) {
+      const yr = parseInt(m[1], 10);
+      const mo = parseInt(m[2], 10);
+      if (mo >= 1 && mo <= 12) return `${yr}-${String(mo).padStart(2, '0')}`;
+    }
+
+    // "May 26", "December 2026", "Oct '26"
+    m = s.match(/\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b[\s'’\-]*(20\d{2}|\d{2})?/i);
+    if (m) {
+      const mo = MONTH_NAMES[m[1].toLowerCase()];
+      let yr = fallbackYear || new Date().getFullYear();
+      if (m[2]) {
+        const yNum = parseInt(m[2], 10);
+        yr = yNum < 100 ? 2000 + yNum : yNum;
+      }
+      return `${yr}-${String(mo).padStart(2, '0')}`;
+    }
+    return null;
+  }
+
+  // ---- Clean short labels for the standard 50/30/20 template ----
+  function cleanTemplateLabel(rawLabel, section) {
+    const s = String(rawLabel || '').replace(/\s+/g, ' ').trim();
+    const low = s.toLowerCase();
+
+    if (low === 'after-tax salary or wages') return 'Salary / Wages';
+    if (low.startsWith('any additional income')) return 'Additional income';
+    if (low === 'rent/mortgage') return 'Rent / Mortgage';
+    if (low.startsWith('homeowners or renters insurance')) return 'Renters / Home insurance';
+    if (low.startsWith('property tax')) return 'Property tax';
+    if (low.startsWith('auto insurance')) return 'Auto insurance';
+    if (low.startsWith('health insurance')) return 'Health insurance';
+    if (low.startsWith('life insurance')) return 'Life insurance';
+    if (low.startsWith('out-of-pocket medical')) return 'Medical costs';
+    if (low.startsWith('electricity and natural gas')) return 'Electricity & gas';
+    if (low.startsWith('sanitation/garbage')) return 'Trash / Sanitation';
+    if (low.startsWith('groceries, toiletries')) return 'Groceries & essentials';
+    if (low.startsWith('parking and registration')) return 'Parking & registration';
+    if (low.startsWith('car maintenance')) return 'Car maintenance';
+    if (low.startsWith('public transportation')) return 'Public transit';
+    if (low.startsWith('minimum student loan')) return 'Student loan (min)';
+    if (low.startsWith('other minimum loan')) return 'Other loan (min)';
+    if (low.startsWith('child support or alimony')) return 'Child support / alimony';
+    if (low.startsWith('clothing, jewelry')) return 'Clothing & jewelry';
+    if (low.startsWith('movie, concert')) return 'Events & tickets';
+    if (low.startsWith('gym or club')) return 'Gym / Club';
+    if (low.startsWith('travel expenses')) return 'Travel';
+    if (low.startsWith('cable or streaming')) return 'Streaming & Spotify';
+    if (low.startsWith('emergency fund')) return 'Emergency fund';
+    if (low.startsWith('savings account')) return 'Savings account';
+    if (low.startsWith('individual retirement')) return 'IRA contributions';
+    if (low.startsWith('excess payments on student')) return 'Extra student loan';
+    if (low.startsWith('excess payments on mortgage')) return 'Extra mortgage';
+    if (low === 'other') {
+      if (section === 'needs') return 'Other (Needs)';
+      if (section === 'wants') return 'Other (Wants)';
+      if (section === 'savings') return 'Other (Savings)';
+    }
+    if (low === 'golf') return 'Golf';
+    // Strip trailing parenthetical descriptions for neat mobile display
+    return s.replace(/\s*\([^)]{15,}\)\s*$/, '').trim();
+  }
+
+  function mapCategory(raw, type, section) {
+    if (type === 'income' || section === 'income') return 'income';
+    if (section === 'savings') return 'savings';
+    const s = String(raw || '').toLowerCase();
+    if (!s) return 'other';
+    if (/inc|salary|paycheck|wage|bonus|refund|dividend|side/.test(s)) return 'income';
+    if (/hous|rent|mortgag|home|apt|hoa|property tax/.test(s)) return 'housing';
+    if (/food|grocer|dining|restaurant|coffee|lunch|dinner|eat|snack|alcohol|meal/.test(s)) return 'food';
+    if (/bill|util|electric|water|garbage|sanitation|trash|internet|wifi|phone|cell|subscri|netflix|spotify|prime|insur|dental|vision|medical|student loan|child support|credit card|loan/.test(s)) return 'bills';
+    if (/trans|car|auto|gasoline|fuel|uber|lyft|transit|train|bus|park|toll|flight|registration/.test(s)) return 'transport';
+    if (/fun|entertain|movie|concert|event|ticket|game|hobby|travel|vacation|cloth|jewelry|gym|golf|gift|decor|house items/.test(s)) return 'fun';
+    if (/sav|invest|401\(k\)|401k|ira|roth|retire|emergency/.test(s)) return 'savings';
+    return 'other';
+  }
+
+  // Split simple additive formulas like "8.97+10.72+6.99" or "200-15+30" (ignores SUM(...), refs like C12)
+  function splitFormulaTerms(formula) {
+    const f = String(formula || '').trim().replace(/^=/, '');
+    if (!f || /[A-Za-z:(]/.test(f)) return [];
+    const tokens = f.match(/[+-]?\s*\d*\.?\d+/g);
+    if (!tokens || tokens.length < 2) return [];
+    return tokens
+      .map(t => parseFloat(t.replace(/\s+/g, '')))
+      .filter(n => Number.isFinite(n) && n !== 0)
+      .map(round2);
+  }
+
+  /**
+   * Detects whether a sheet uses the 50/30/20 monthly budget layout:
+   * sections for MONTHLY INCOME, Needs, Wants, Savings & debt repayment.
+   * Returns { labelCol, amountCol } or null.
+   */
+  function detect503020Template(rows) {
+    let foundIncome = false;
+    let foundNeedsOrWants = false;
+    let labelCol = -1;
+
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < Math.min(rows[r].length, 4); c++) {
+        const low = String(rows[r][c] || '').toLowerCase().trim();
+        if (low === 'monthly income') {
+          foundIncome = true;
+          labelCol = c;
+        }
+        if (low.startsWith('needs (monthly)') || low.startsWith('wants (monthly)')) {
+          foundNeedsOrWants = true;
+        }
+      }
+    }
+    if (!foundIncome || !foundNeedsOrWants || labelCol === -1) return null;
+    return { labelCol, amountCol: labelCol + 1 };
+  }
+
+  function extract503020Items(sheet, options, makeId) {
+    const tmpl = detect503020Template(sheet.rows);
+    if (!tmpl) return [];
+
+    const skipZero = options?.skipZero !== false;
+    const splitFormulas = !!options?.splitFormulas;
+    const nowIso = new Date().toISOString();
+    const { labelCol, amountCol } = tmpl;
+
+    let section = null; // 'income' | 'needs' | 'wants' | 'savings'
+    const items = [];
+
+    for (let r = 0; r < sheet.rows.length; r++) {
+      const rawLabel = String(sheet.rows[r][labelCol] || '').replace(/\s+/g, ' ').trim();
+      if (!rawLabel) continue;
+      const low = rawLabel.toLowerCase();
+
+      // Section switches
+      if (low === 'monthly income') { section = 'income'; continue; }
+      if (low === 'expenses') { section = null; continue; }
+      if (low.startsWith('needs (monthly)') || low === 'needs') { section = 'needs'; continue; }
+      if (low.startsWith('wants (monthly)') || low === 'wants') { section = 'wants'; continue; }
+      if (low.startsWith('savings and debt repayment')) { section = 'savings'; continue; }
+
+      // Skip rows before any section or total/summary rows
+      if (!section) continue;
+      if (low === 'total' || low.startsWith('total ') || low === 'income remaining' || low === 'amount') {
+        continue;
+      }
+
+      const rawVal = sheet.rows[r][amountCol];
+      const num = parseCurrencyNumber(rawVal);
+      const amount = Number.isNaN(num) ? 0 : round2(num);
+      if (skipZero && amount === 0) continue;
+
+      const type = section === 'income' ? 'income' : 'expense';
+      const name = cleanTemplateLabel(rawLabel, section);
+      const category = mapCategory(rawLabel, type, section);
+
+      const formula = sheet.formulas?.[r]?.[amountCol] || '';
+      const terms = splitFormulas ? splitFormulaTerms(formula) : [];
+      const subItems = terms.map((val, idx) => ({
+        id: makeId(),
+        description: `Entry ${idx + 1}`,
+        amount: val,
+        at: nowIso,
+      }));
+
+      items.push({
+        id: makeId(),
+        name,
+        type,
+        category,
+        amount,
+        history: [],
+        subItems,
+      });
+    }
+    return items;
+  }
+
+  function isTemplateWorkbook(parsed) {
+    if (!parsed || !Array.isArray(parsed.sheets)) return false;
+    return parsed.sheets.some(s => detect503020Template(s.rows) !== null);
+  }
+
+  // ---- Generic fallback column mapper ----
   function detectColumns(rows) {
     const headerKeywords = [
       'item', 'name', 'category', 'amount', 'total', 'cost', 'price', 'value',
@@ -408,8 +594,7 @@
 
     let headerRow = 0;
     let bestScore = -1;
-    const scanLimit = Math.min(rows.length, 10);
-    for (let r = 0; r < scanLimit; r++) {
+    for (let r = 0; r < Math.min(rows.length, 10); r++) {
       let score = 0;
       for (const cell of rows[r]) {
         const low = String(cell || '').toLowerCase().trim();
@@ -435,14 +620,10 @@
     const categoryCol = findCol(['category', 'group', 'bucket', 'tag', 'class'], nameCol >= 0 ? [nameCol] : []);
     let descCol = findCol(['sub-item', 'subitem', 'description', 'desc', 'detail', 'memo', 'note', 'notes', 'comment', 'merchant', 'vendor'], nameCol >= 0 ? [nameCol] : []);
 
-    // Fallback: if category column exists and nameCol missing, use category as name
     if (nameCol === -1 && categoryCol !== -1) nameCol = categoryCol;
-    // Fallback: if descCol exists and nameCol missing, promote descCol
     if (nameCol === -1 && descCol !== -1) { nameCol = descCol; descCol = -1; }
-    // Fallback: pick first text column for name
     if (nameCol === -1 && headers.length > 0) nameCol = 0;
 
-    // Fallback: pick column with most numeric values for amount
     if (amountCol === -1 && rows.length > headerRow + 1) {
       let bestAmtCol = -1;
       let bestAmtCount = 0;
@@ -457,7 +638,6 @@
       amountCol = bestAmtCol;
     }
 
-    // Check if headerRow is actually a data row (e.g. headerless CSV like "Rent,1800")
     const looksLikeHeader = bestScore >= 2;
     return {
       hasHeader: looksLikeHeader,
@@ -470,20 +650,6 @@
     };
   }
 
-  function mapCategory(raw, type) {
-    if (type === 'income') return 'income';
-    const s = String(raw || '').toLowerCase();
-    if (!s) return 'other';
-    if (/inc|salary|paycheck|wage|bonus|refund|dividend|side/.test(s)) return 'income';
-    if (/hous|rent|mortgag|home|apt|hoa|property/.test(s)) return 'housing';
-    if (/food|grocer|dining|restaurant|coffee|lunch|dinner|eat|snack/.test(s)) return 'food';
-    if (/bill|util|electric|water|gas bill|internet|wifi|phone|cell|subscri|netflix|spotify|insur/.test(s)) return 'bills';
-    if (/trans|car|auto|fuel|uber|lyft|transit|train|bus|park|toll|flight/.test(s)) return 'transport';
-    if (/fun|entertain|movie|game|hobby|travel|vacation|shop|cloth|gym/.test(s)) return 'fun';
-    if (/sav|invest|401k|ira|roth|retire|emergency|fund/.test(s)) return 'savings';
-    return 'other';
-  }
-
   function inferType(rawType, rawName, rawAmountNum, defaultType) {
     const t = String(rawType || '').toLowerCase().trim();
     if (t) {
@@ -491,11 +657,8 @@
       if (/^(exp|out|\-|−|debit|spend|cost|bill|withdraw)/.test(t) || t.includes('expense')) return 'expense';
     }
     if (defaultType === 'income' || defaultType === 'expense') return defaultType;
-    // Auto mode
     if (rawAmountNum < 0) return 'expense';
-    if (/\b(paycheck|salary|income|bonus|dividend|deposit|refund|payday|earnings|freelance)\b/i.test(rawName)) {
-      return 'income';
-    }
+    if (/\b(paycheck|salary|income|bonus|dividend|deposit|refund|payday|earnings|freelance)\b/i.test(rawName)) return 'income';
     return 'expense';
   }
 
@@ -519,16 +682,15 @@
       const num = parseCurrencyNumber(rawAmt);
       const name = rawName || rawDesc;
       if (!name) continue;
-      // Skip obvious "Total" summary rows
       if (/^(grand\s+)?total\b/i.test(name) && !rawDesc) continue;
-      const amount = Number.isNaN(num) ? 0 : Math.round(Math.abs(num) * 100) / 100;
+      const amount = Number.isNaN(num) ? 0 : round2(Math.abs(num));
       const type = inferType(rawType, `${name} ${rawCat}`, Number.isNaN(num) ? 0 : num, defaultType);
       const category = mapCategory(rawCat || name, type);
 
       const groupKey = `${type}::${name.toLowerCase()}`;
       if (groupDuplicates && indexMap.has(groupKey)) {
         const existing = indexMap.get(groupKey);
-        existing.amount = Math.round((existing.amount + amount) * 100) / 100;
+        existing.amount = round2(existing.amount + amount);
         if (!Array.isArray(existing.subItems)) existing.subItems = [];
         existing.subItems.push({
           id: makeId(),
@@ -544,9 +706,7 @@
           category,
           amount,
           history: [],
-          subItems: rawDesc
-            ? [{ id: makeId(), description: rawDesc, amount, at: nowIso }]
-            : [],
+          subItems: rawDesc ? [{ id: makeId(), description: rawDesc, amount, at: nowIso }] : [],
         };
         items.push(newItem);
         indexMap.set(groupKey, newItem);
@@ -561,6 +721,12 @@
     parseCSV,
     parseXLSX,
     parseCurrencyNumber,
+    parseMonthFromSheetName,
+    detect503020Template,
+    isTemplateWorkbook,
+    extract503020Items,
+    splitFormulaTerms,
+    cleanTemplateLabel,
     detectColumns,
     mapCategory,
     buildItemsFromRows,

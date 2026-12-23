@@ -689,6 +689,74 @@
             ${CATEGORIES.map(c => `<option value="${c.id}" ${(isInc && c.id === 'income') || (!isInc && c.id === 'other') ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
           </select>
         </div>`;
+    } else if (activeModal === 'templateImport' && importSession) {
+      const imp = window.ClearBudgetImport;
+      const selectedEntries = importSession.sheetConfigs.filter(sc => sc.selected && sc.targetMonth);
+      const totalItems = selectedEntries.reduce((acc, sc) => {
+        const sheet = importSession.sheets[sc.index];
+        return acc + imp.extract503020Items(sheet, {
+          skipZero: importSession.skipZero,
+          splitFormulas: importSession.splitFormulas,
+        }, uid).length;
+      }, 0);
+
+      hdr.innerHTML = `
+        <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Cancel</button>
+        <span class="font-bold text-sm truncate">Import Monthly Budget</span>
+        <button onclick="confirmTemplateImport()" ${selectedEntries.length === 0 ? 'disabled' : ''} class="px-3 py-1.5 rounded-full text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">
+          Import (${selectedEntries.length})
+        </button>`;
+
+      const sheetRows = importSession.sheetConfigs.map((sc) => {
+        const sheet = importSession.sheets[sc.index];
+        const items = imp.extract503020Items(sheet, {
+          skipZero: importSession.skipZero,
+          splitFormulas: importSession.splitFormulas,
+        }, uid);
+        const inc = items.filter(x => x.type === 'income').reduce((a, b) => a + b.amount, 0);
+        const exp = items.filter(x => x.type !== 'income').reduce((a, b) => a + b.amount, 0);
+        const subCount = items.reduce((a, b) => a + b.subItems.length, 0);
+        const monthText = sc.targetMonth ? formatMonthLabel(sc.targetMonth) : 'Not a month tab';
+        return `
+          <label class="flex items-center justify-between gap-2.5 px-3 py-2.5 cursor-pointer">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <input type="checkbox" ${sc.selected ? 'checked' : ''} onchange="toggleTemplateSheet(${sc.index}, this.checked)" />
+              <div class="min-w-0">
+                <div class="text-sm font-semibold truncate">${esc(sheet.name)}</div>
+                <div class="text-xs text-[var(--muted-foreground)] truncate">${esc(monthText)} · ${items.length} items${subCount > 0 ? ` (${subCount} sub)` : ''}</div>
+              </div>
+            </div>
+            <div class="text-right shrink-0 text-xs font-semibold tabular">
+              <div style="color: var(--cb-income);">+${formatMoney(inc)}</div>
+              <div style="color: var(--cb-expense);">−${formatMoney(exp)}</div>
+            </div>
+          </label>`;
+      }).join('');
+
+      body.innerHTML = `
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3 space-y-2">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] truncate">${esc(importSession.fileName)} · 50/30/20 template detected</div>
+          <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+            <input type="checkbox" ${importSession.skipZero ? 'checked' : ''} onchange="setTemplateOption('skipZero', this.checked)" />
+            Skip $0 / empty rows
+          </label>
+          <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+            <input type="checkbox" ${importSession.splitFormulas ? 'checked' : ''} onchange="setTemplateOption('splitFormulas', this.checked)" />
+            Split summed formulas (e.g. 8.97+10.72) into sub-items
+          </label>
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <button onclick="setTemplateOption('mode', 'replace')" class="py-2 rounded-xl text-xs font-semibold" style="${importSession.mode === 'replace' ? 'background: var(--cb-accent); color:#fff;' : 'background:var(--background); border:1px solid var(--border);'}">Replace Months</button>
+            <button onclick="setTemplateOption('mode', 'merge')" class="py-2 rounded-xl text-xs font-semibold" style="${importSession.mode === 'merge' ? 'background: var(--cb-accent); color:#fff;' : 'background:var(--background); border:1px solid var(--border);'}">Add to Months</button>
+          </div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">
+          ${sheetRows}
+        </div>
+
+        <button onclick="confirmTemplateImport()" ${selectedEntries.length === 0 ? 'disabled' : ''} class="w-full py-3 rounded-2xl text-white font-bold text-sm disabled:opacity-40" style="background: var(--cb-accent);">
+          Import ${selectedEntries.length} Month${selectedEntries.length === 1 ? '' : 's'} (${totalItems} items)
+        </button>`;
     } else if (activeModal === 'importPreview' && importSession) {
       const imp = window.ClearBudgetImport;
       const sheet = importSession.sheets[importSession.sheetIndex] || importSession.sheets[0];
@@ -1150,6 +1218,29 @@
     if (!imp) { showToast('Importer still loading—try again'); return; }
     try {
       const parsed = await imp.parseSpreadsheetFile(file);
+      if (imp.isTemplateWorkbook(parsed)) {
+        const sheetConfigs = parsed.sheets
+          .map((s, index) => {
+            const tmpl = imp.detect503020Template(s.rows);
+            if (!tmpl) return null;
+            const targetMonth = imp.parseMonthFromSheetName(s.name);
+            return { index, targetMonth, selected: targetMonth !== null };
+          })
+          .filter(Boolean);
+
+        importSession = {
+          fileName: file.name,
+          sheets: parsed.sheets,
+          sheetConfigs,
+          skipZero: true,
+          splitFormulas: false,
+          mode: 'replace',
+        };
+        activeModal = 'templateImport';
+        renderModal();
+        return;
+      }
+
       const firstRows = parsed.sheets[0].rows;
       importSession = {
         fileName: file.name,
@@ -1169,6 +1260,55 @@
         : 'Could not read that file. Try exporting it as Excel (.xlsx) or CSV.';
       alert(msg);
     }
+  };
+
+  window.toggleTemplateSheet = (index, checked) => {
+    const sc = importSession?.sheetConfigs?.find(x => x.index === index);
+    if (!sc) return;
+    if (checked && !sc.targetMonth) {
+      sc.targetMonth = selectedMonth;
+    }
+    sc.selected = checked;
+    renderModal();
+  };
+
+  window.setTemplateOption = (key, val) => {
+    if (!importSession) return;
+    importSession[key] = val;
+    renderModal();
+  };
+
+  window.confirmTemplateImport = () => {
+    if (!importSession) return;
+    const imp = window.ClearBudgetImport;
+    const chosen = importSession.sheetConfigs.filter(sc => sc.selected && sc.targetMonth);
+    if (chosen.length === 0) { showToast('Select at least one month'); return; }
+
+    let latestMonth = null;
+    let totalItems = 0;
+    for (const sc of chosen) {
+      const sheet = importSession.sheets[sc.index];
+      const items = imp.extract503020Items(sheet, {
+        skipZero: importSession.skipZero,
+        splitFormulas: importSession.splitFormulas,
+      }, uid);
+      if (importSession.mode === 'replace') {
+        state.months[sc.targetMonth] = items;
+      } else {
+        const existing = ensureMonth(sc.targetMonth);
+        existing.push(...items);
+      }
+      totalItems += items.length;
+      if (!latestMonth || sc.targetMonth > latestMonth) latestMonth = sc.targetMonth;
+    }
+
+    if (latestMonth) selectedMonth = latestMonth;
+    currentTab = 'months';
+    importSession = null;
+    activeModal = null;
+    saveState();
+    showToast(`Imported ${chosen.length} month${chosen.length === 1 ? '' : 's'} (${totalItems} items)`);
+    render();
   };
 
   window.changeImportSheet = (idx) => {

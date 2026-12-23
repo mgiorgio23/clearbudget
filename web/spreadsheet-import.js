@@ -550,15 +550,19 @@
 
       const rawVal = sheet.rows[r][amountCol];
       const num = parseCurrencyNumber(rawVal);
-      const amount = Number.isNaN(num) ? 0 : round2(num);
-      if (skipZero && amount === 0) continue;
+      const rawAmount = Number.isNaN(num) ? 0 : round2(num);
+      if (skipZero && rawAmount === 0) continue;
 
-      const type = section === 'income' ? 'income' : 'expense';
+      const isSavingsSection = section === 'savings';
+      const type = section === 'income' ? 'income' : (isSavingsSection ? 'contribution' : 'expense');
+      // Keep 401(k) & savings contribution amounts positive and separate from budget expenses
+      const amount = isSavingsSection ? Math.abs(rawAmount) : rawAmount;
       const name = cleanTemplateLabel(rawLabel, section);
       const category = mapCategory(rawLabel, type, section);
 
       const formula = sheet.formulas?.[r]?.[amountCol] || '';
-      const terms = splitFormulas ? splitFormulaTerms(formula) : [];
+      const rawTerms = splitFormulas ? splitFormulaTerms(formula) : [];
+      const terms = isSavingsSection ? rawTerms.map(v => Math.abs(v)) : rawTerms;
       const subItems = terms.map((val, idx) => ({
         id: makeId(),
         description: `Entry ${idx + 1}`,

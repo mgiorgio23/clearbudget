@@ -90,7 +90,6 @@
     { name: 'Transport / Gas', type: 'expense', category: 'transport' },
     { name: 'Dining Out', type: 'expense', category: 'food' },
     { name: 'Subscriptions', type: 'expense', category: 'bills' },
-    { name: 'Savings', type: 'expense', category: 'savings' },
   ];
 
   const uid = () => 'cb_' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
@@ -185,13 +184,43 @@
   }
 
   let storageAvailable = true;
+  function migrateState(parsed) {
+    let changed = false;
+    for (const key of Object.keys(parsed.months || {})) {
+      const list = parsed.months[key];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (item.category === 'savings' && item.type === 'expense') {
+          item.type = 'contribution';
+          changed = true;
+        }
+        if (item.type === 'contribution' && Number(item.amount) < 0) {
+          item.amount = Math.abs(Number(item.amount));
+          changed = true;
+        }
+        if (item.type === 'contribution' && Array.isArray(item.subItems)) {
+          for (const sub of item.subItems) {
+            if (Number(sub.amount) < 0) {
+              sub.amount = Math.abs(Number(sub.amount));
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    if (changed) {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed)); } catch {}
+    }
+    return parsed;
+  }
+
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.months === 'object' && parsed.months !== null) {
-          return parsed;
+          return migrateState(parsed);
         }
       }
     } catch {
@@ -217,7 +246,7 @@
   let addItemType = 'expense';
   let adjustSign = 1; // 1 for +, -1 for -
   let expandedSubItems = new Set();
-  let savingsChartMode = 'allocated'; // 'allocated' | 'kept'
+  let savingsChartMode = 'savings'; // 'savings' | 'contrib'
   let breakdownScope = 'all'; // 'all' | 'month'
   let importSession = null; // { fileName, sheets, sheetIndex, mapping, defaultType, groupDuplicates, mode, targetMonth }
   let toastTimer = null;
@@ -243,37 +272,33 @@
     const items = getMonthItems(key);
     let income = 0;
     let expense = 0;
-    let savings = 0;
-    let spending = 0;
+    let contributions = 0;
     for (const item of items) {
       const amt = Number(item.amount) || 0;
       if (item.type === 'income') {
         income += amt;
+      } else if (item.type === 'contribution' || item.category === 'savings') {
+        contributions += Math.abs(amt);
       } else {
         expense += amt;
-        if (item.category === 'savings') savings += amt;
-        else spending += amt;
       }
     }
     const r = (n) => Math.round(n * 100) / 100;
     income = r(income);
     expense = r(expense);
-    savings = r(savings);
-    spending = r(spending);
-    const net = r(income - expense);
-    const totalKept = r(income - spending);
+    contributions = r(contributions);
+    // Savings are derived directly as Income - Expenses (not an expense line item)
+    const savings = r(income - expense);
     const savingsRate = income > 0 ? Math.round((savings / income) * 1000) / 10 : 0;
-    const keptRate = income > 0 ? Math.round((totalKept / income) * 1000) / 10 : 0;
     return {
       income,
       expense,
+      contributions,
       savings,
-      spending,
-      net,
-      totalKept,
+      net: savings,
       savingsRate,
-      keptRate,
-      count: items.length,
+      count: items.filter(it => it.type !== 'contribution' && it.category !== 'savings').length,
+      contribCount: items.filter(it => it.type === 'contribution' || it.category === 'savings').length,
     };
   }
 
@@ -308,18 +333,18 @@
   function renderSummaryCardHTML(key) {
     const t = monthTotals(key);
     const ratio = t.income > 0 ? Math.min(100, Math.round((t.expense / t.income) * 100)) : (t.expense > 0 ? 100 : 0);
-    const netColor = t.net >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)';
+    const savColor = t.savings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)';
     const barColor = t.expense > t.income ? 'var(--cb-expense)' : 'var(--cb-accent)';
 
     return `
       <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
         <div class="flex items-end justify-between gap-3">
           <div class="min-w-0">
-            <div class="text-xs font-medium text-[var(--muted-foreground)]">Left Over (Net)</div>
-            <div id="sum-net" class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color:${netColor};">${formatMoney(t.net, t.net > 0)}</div>
+            <div class="text-xs font-medium text-[var(--muted-foreground)]">Savings (Income − Expenses)</div>
+            <div id="sum-net" class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color:${savColor};">${formatMoney(t.savings, t.savings > 0)}</div>
           </div>
           <div class="text-right shrink-0">
-            <div id="sum-ratio" class="text-xs font-semibold tabular text-[var(--muted-foreground)]">${t.income > 0 ? `${ratio}% spent` : (t.expense > 0 ? 'No income yet' : 'Ready')}</div>
+            <div id="sum-ratio" class="text-xs font-semibold tabular text-[var(--muted-foreground)]">${t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'No income yet' : 'Ready')}</div>
           </div>
         </div>
 
@@ -338,8 +363,8 @@
           </div>
         </div>
         <div class="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs tabular">
-          <span class="text-[var(--muted-foreground)]">Saved: <strong id="sum-saved" style="color: var(--cb-accent);">${formatMoney(t.savings)}</strong></span>
-          <span class="text-[var(--muted-foreground)]">Spending: <strong id="sum-spending" class="text-[var(--foreground)]">${formatMoney(t.spending)}</strong></span>
+          <span class="text-[var(--muted-foreground)]">${t.income > 0 ? `${ratio}% of income spent` : 'No income yet'}</span>
+          <span class="text-[var(--muted-foreground)]">401(k) / Contrib.: <strong id="sum-contrib" style="color: var(--cb-accent);">${formatMoney(t.contributions)}</strong></span>
         </div>
       </section>`;
   }
@@ -347,23 +372,21 @@
   function updateSummaryDOM() {
     const t = monthTotals(selectedMonth);
     const ratio = t.income > 0 ? Math.min(100, Math.round((t.expense / t.income) * 100)) : (t.expense > 0 ? 100 : 0);
-    const netColor = t.net >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)';
+    const savColor = t.savings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)';
     const barColor = t.expense > t.income ? 'var(--cb-expense)' : 'var(--cb-accent)';
 
     const netEl = document.getElementById('sum-net');
-    if (netEl) { netEl.textContent = formatMoney(t.net, t.net > 0); netEl.style.color = netColor; }
+    if (netEl) { netEl.textContent = formatMoney(t.savings, t.savings > 0); netEl.style.color = savColor; }
     const incEl = document.getElementById('sum-income');
     if (incEl) incEl.textContent = formatMoney(t.income);
     const expEl = document.getElementById('sum-expense');
     if (expEl) expEl.textContent = formatMoney(t.expense);
     const ratioEl = document.getElementById('sum-ratio');
-    if (ratioEl) ratioEl.textContent = t.income > 0 ? `${ratio}% spent` : (t.expense > 0 ? 'No income yet' : 'Ready');
+    if (ratioEl) ratioEl.textContent = t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'No income yet' : 'Ready');
     const barEl = document.getElementById('sum-bar');
     if (barEl) { barEl.style.width = `${ratio}%`; barEl.style.background = barColor; }
-    const savedEl = document.getElementById('sum-saved');
-    if (savedEl) savedEl.textContent = formatMoney(t.savings);
-    const spendEl = document.getElementById('sum-spending');
-    if (spendEl) spendEl.textContent = formatMoney(t.spending);
+    const contribEl = document.getElementById('sum-contrib');
+    if (contribEl) contribEl.textContent = formatMoney(t.contributions);
   }
 
   function renderBudgetView() {
@@ -371,7 +394,9 @@
     const prevKey = shiftMonthKey(selectedMonth, -1);
     const hasPrevData = getMonthItems(prevKey).length > 0;
     const allItems = getMonthItems(selectedMonth);
-    const items = allItems.filter(it => filterType === 'all' || it.type === filterType);
+    const budgetItems = allItems.filter(it => it.type !== 'contribution' && it.category !== 'savings');
+    const contribItems = allItems.filter(it => it.type === 'contribution' || it.category === 'savings');
+    const items = budgetItems.filter(it => filterType === 'all' || it.type === filterType);
 
     const storageNotice = !storageAvailable
       ? `<div class="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--muted-foreground)]">Viewer storage is restricted—use <strong>Settings → Export JSON</strong> to save backups, or host on GitHub Pages for persistent iPhone saving.</div>`
@@ -408,7 +433,7 @@
       </div>`;
 
     let listHTML = '';
-    if (allItems.length === 0) {
+    if (budgetItems.length === 0) {
       listHTML = `
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center space-y-3">
           <div class="text-base font-semibold">Nothing tracked for ${esc(formatMonthLabel(selectedMonth))}</div>
@@ -428,6 +453,20 @@
       listHTML = `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${items.map(renderItemRow).join('')}</div>`;
     }
 
+      const contribSection = `
+        <section class="space-y-2 pt-2">
+          <div class="flex items-center justify-between gap-2 px-0.5">
+            <div>
+              <h2 class="text-sm font-bold">401(k) & Contributions</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Tracked separately — not subtracted from income</p>
+            </div>
+            <button onclick="openAddItem('contribution')" class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0" style="color: var(--cb-accent); background: var(--cb-accent-soft);">+ Add</button>
+          </div>
+          ${contribItems.length === 0
+            ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl px-3.5 py-3 text-xs text-[var(--muted-foreground)]">No 401(k) or retirement contributions logged for ${esc(formatMonthLabel(selectedMonth))}.</div>`
+            : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${contribItems.map(renderItemRow).join('')}</div>`}
+        </section>`;
+
     return `
       ${storageNotice}
       ${monthBar}
@@ -439,13 +478,16 @@
       </div>
       ${listHTML}
       ${actionButtons}
+      ${contribSection}
     `;
   }
 
   function renderItemRow(item) {
     const isInc = item.type === 'income';
-    const dotColor = isInc ? 'var(--cb-income)' : (CAT_MAP[item.category]?.color || 'var(--cb-expense)');
-    const amtText = Number(item.amount) === 0 ? '' : String(Number(item.amount));
+    const isContrib = item.type === 'contribution' || item.category === 'savings';
+    const dotColor = isInc ? 'var(--cb-income)' : (isContrib ? 'var(--cb-accent)' : (CAT_MAP[item.category]?.color || 'var(--cb-expense)'));
+    const displayAmt = isContrib ? Math.abs(Number(item.amount) || 0) : (Number(item.amount) || 0);
+    const amtText = displayAmt === 0 ? '' : String(displayAmt);
     const subs = Array.isArray(item.subItems) ? item.subItems : [];
     const isExpanded = expandedSubItems.has(item.id);
 
@@ -501,19 +543,19 @@
     const keysAsc = [...keysDesc].reverse();
     const statsAsc = keysAsc.map(k => ({ key: k, label: formatMonthShort(k), ...monthTotals(k) }));
 
-    // Aggregate Savings KPIs
+    // Aggregate KPIs: Savings = Income - Expenses (contributions tracked separately & positively)
     const totalIncome = statsAsc.reduce((a, s) => a + s.income, 0);
+    const totalExpense = statsAsc.reduce((a, s) => a + s.expense, 0);
     const totalSavings = statsAsc.reduce((a, s) => a + s.savings, 0);
-    const totalKept = statsAsc.reduce((a, s) => a + s.totalKept, 0);
+    const totalContrib = statsAsc.reduce((a, s) => a + s.contributions, 0);
     const avgSavings = totalSavings / Math.max(1, statsAsc.length);
     const savingsRate = totalIncome > 0 ? (totalSavings / totalIncome) * 100 : 0;
-    const keptRate = totalIncome > 0 ? (totalKept / totalIncome) * 100 : 0;
 
-    // 1. Cumulative Savings / Total Kept Area Chart
-    const useKept = savingsChartMode === 'kept';
+    // 1. Cumulative Savings / Contributions Area Chart
+    const useContrib = savingsChartMode === 'contrib';
     let running = 0;
     const cumSeries = statsAsc.map(s => {
-      running = Math.round((running + (useKept ? s.totalKept : s.savings)) * 100) / 100;
+      running = Math.round((running + (useContrib ? s.contributions : s.savings)) * 100) / 100;
       return { key: s.key, label: s.label, val: running };
     });
     const cumMin = Math.min(0, ...cumSeries.map(d => d.val));
@@ -532,7 +574,7 @@
     const areaPath = cumPts.length > 1
       ? `${linePath} L${cumPts[cumPts.length - 1].x.toFixed(1)},${baseZeroY.toFixed(1)} L${cumPts[0].x.toFixed(1)},${baseZeroY.toFixed(1)} Z`
       : '';
-    const lineColor = useKept ? '#16a34a' : '#0f766e';
+    const lineColor = useContrib ? '#0f766e' : '#16a34a';
 
     const labelStep = cumPts.length > 6 ? 2 : 1;
     const cumSvg = `
@@ -556,11 +598,11 @@
           </g>`).join('')}
       </svg>`;
 
-    // 2. Monthly Savings Bar Chart
+    // 2. Monthly Savings / Contributions Bar Chart
     const mSeries = statsAsc.slice(-8).map(s => ({
       key: s.key,
       label: s.label.split(' ')[0],
-      val: useKept ? s.totalKept : s.savings,
+      val: useContrib ? s.contributions : s.savings,
     }));
     const mMax = Math.max(1, ...mSeries.map(d => Math.abs(d.val)));
     const hasNeg = mSeries.some(d => d.val < 0);
@@ -582,7 +624,7 @@
         </g>`;
     }).join('');
 
-    // 3. Income vs. Expenses Grouped Bar Chart (last 6 months for readability)
+    // 3. Income vs. Living Expenses Grouped Bar Chart (last 6 months)
     const chartKeys = statsAsc.slice(-6);
     let maxVal = 1;
     for (const s of chartKeys) maxVal = Math.max(maxVal, s.income, s.expense);
@@ -600,13 +642,13 @@
         </g>`;
     }).join('');
 
-    // 4. Category Breakdown Horizontal Bars
+    // 4. Expense Category Breakdown (excludes 401(k)/contributions so spending shares are true!)
     const scopeKeys = breakdownScope === 'month' ? [selectedMonth] : keysAsc;
     const catTotals = new Map();
     let catGrandTotal = 0;
     for (const k of scopeKeys) {
       for (const it of getMonthItems(k)) {
-        if (it.type !== 'expense') continue;
+        if (it.type !== 'expense' || it.category === 'savings') continue;
         const amt = Number(it.amount) || 0;
         const catId = it.category || 'other';
         catTotals.set(catId, (catTotals.get(catId) || 0) + amt);
@@ -645,13 +687,13 @@
         <button onclick="openMonth('${k}')" class="w-full text-left bg-[var(--card)] border rounded-2xl p-3.5 space-y-2 transition" style="border-color:${isCur ? 'var(--cb-accent)' : 'var(--border)'};">
           <div class="flex items-center justify-between gap-2">
             <span class="font-bold text-sm">${esc(formatMonthLabel(k))}</span>
-            <span class="text-sm font-bold tabular" style="color:${t.net >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(t.net, t.net > 0)}</span>
+            <span class="text-sm font-bold tabular" style="color:${t.savings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(t.savings, t.savings > 0)}</span>
           </div>
           <div class="flex items-center flex-wrap gap-2 text-xs tabular text-[var(--muted-foreground)]">
             <span style="color: var(--cb-income);">+${formatMoney(t.income).replace(/^\+/, '')}</span>
             <span>•</span>
             <span style="color: var(--cb-expense);">−${formatMoney(t.expense).replace(/^−/, '')}</span>
-            ${t.savings !== 0 ? `<span>•</span><span style="color: var(--cb-accent);">Saved ${fmtCompact(t.savings)}</span>` : ''}
+            ${t.contributions > 0 ? `<span>•</span><span style="color: var(--cb-accent);">401(k)+ ${fmtCompact(t.contributions)}</span>` : ''}
           </div>
         </button>`;
     }).join('');
@@ -671,32 +713,32 @@
       <section class="grid grid-cols-2 gap-2.5">
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
           <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Savings</div>
-          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-accent);">${formatMoney(totalSavings)}</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color:${totalSavings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(totalSavings)}</div>
           <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">${savingsRate.toFixed(1)}% of income</div>
         </div>
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
-          <div class="text-xs font-medium text-[var(--muted-foreground)]">Avg / Month</div>
-          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-accent);">${formatMoney(avgSavings)}</div>
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">Avg Saved / Mo</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color:${avgSavings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(avgSavings)}</div>
           <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">${statsAsc.length} month${statsAsc.length === 1 ? '' : 's'}</div>
         </div>
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
-          <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Kept</div>
-          <div class="text-lg font-bold tabular mt-0.5" style="color:${totalKept >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(totalKept, totalKept > 0)}</div>
-          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">${keptRate.toFixed(1)}% retained</div>
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">401(k) & Contrib.</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-accent);">${formatMoney(totalContrib)}</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">Tracked separately</div>
         </div>
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
-          <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Income</div>
-          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-income);">${formatMoney(totalIncome)}</div>
-          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">Unspent ${fmtCompact(totalIncome - (totalSavings + statsAsc.reduce((a, s) => a + s.spending, 0)))}</div>
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Expenses</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-expense);">${formatMoney(totalExpense)}</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">of ${fmtCompact(totalIncome)} in</div>
         </div>
       </section>
 
       <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
         <div class="flex items-center justify-between gap-2 flex-wrap">
-          <h2 class="text-sm font-bold">${useKept ? 'Cumulative Kept' : 'Cumulative Savings'}</h2>
+          <h2 class="text-sm font-bold">${useContrib ? 'Cumulative Contributions' : 'Cumulative Savings'}</h2>
           <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
-            ${modeBtn('allocated', 'Savings')}
-            ${modeBtn('kept', 'Total Kept')}
+            ${modeBtn('savings', 'Savings')}
+            ${modeBtn('contrib', '401(k)+')}
           </div>
         </div>
         <div class="w-full">${cumSvg}</div>
@@ -704,8 +746,8 @@
 
       <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
         <div class="flex items-center justify-between gap-2">
-          <h2 class="text-sm font-bold">${useKept ? 'Monthly Kept' : 'Monthly Savings'}</h2>
-          <span class="text-xs font-semibold tabular" style="color:${lineColor};">${useKept ? 'Income − Living' : 'Savings category'}</span>
+          <h2 class="text-sm font-bold">${useContrib ? 'Monthly Contributions' : 'Monthly Savings'}</h2>
+          <span class="text-xs font-semibold tabular" style="color:${lineColor};">${useContrib ? '401(k), IRA & more' : 'Income − Expenses'}</span>
         </div>
         <svg viewBox="0 0 340 132" class="w-full">
           <line x1="16" y1="${zeroY.toFixed(1)}" x2="324" y2="${zeroY.toFixed(1)}" stroke="currentColor" opacity="0.18" stroke-width="1"></line>
@@ -731,7 +773,7 @@
 
       <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
         <div class="flex items-center justify-between gap-2 flex-wrap">
-          <h2 class="text-sm font-bold">Category Breakdown</h2>
+          <h2 class="text-sm font-bold">Expense Breakdown</h2>
           <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
             ${scopeBtn('all', 'All')}
             ${scopeBtn('month', esc(formatMonthShort(selectedMonth)))}
@@ -873,8 +915,8 @@
             class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm font-semibold focus:outline-none" />
           <div class="grid grid-cols-2 gap-2">
             <button onclick="toggleItemTypeFromModal('${item.id}')" class="py-2 px-3 rounded-xl text-xs font-semibold"
-              style="color:${item.type === 'income' ? 'var(--cb-income)' : 'var(--cb-expense)'}; background:${item.type === 'income' ? 'var(--cb-income-soft)' : 'var(--cb-expense-soft)'};">
-              ${item.type === 'income' ? '+ Income' : '− Expense'}
+              style="color:${item.type === 'income' ? 'var(--cb-income)' : (item.type === 'contribution' ? 'var(--cb-accent)' : 'var(--cb-expense)')}; background:${item.type === 'income' ? 'var(--cb-income-soft)' : (item.type === 'contribution' ? 'var(--cb-accent-soft)' : 'var(--cb-expense-soft)')};">
+              ${item.type === 'income' ? '+ Income' : (item.type === 'contribution' ? '401(k) / Contrib.' : '− Expense')}
             </button>
             <select onchange="updateItemCategory('${item.id}', this.value); renderModal();"
               class="px-2.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold focus:outline-none">
@@ -888,13 +930,14 @@
       const isInc = addItemType === 'income';
       hdr.innerHTML = `
         <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Cancel</button>
-        <span class="font-bold text-sm">${isInc ? 'New Income' : 'New Expense'}</span>
+        <span class="font-bold text-sm">${addItemType === 'income' ? 'New Income' : (addItemType === 'contribution' ? 'New Contribution' : 'New Expense')}</span>
         <button onclick="submitAddItem()" class="px-3 py-1.5 rounded-full text-xs font-bold text-white" style="background: var(--cb-accent);">Save</button>`;
 
       body.innerHTML = `
-        <div class="grid grid-cols-2 gap-2">
-          <button onclick="setAddItemType('income')" class="py-2 rounded-xl text-sm font-semibold" style="${isInc ? 'background: var(--cb-income); color:#fff;' : 'background:var(--card); border:1px solid var(--border);'}">Income (+)</button>
-          <button onclick="setAddItemType('expense')" class="py-2 rounded-xl text-sm font-semibold" style="${!isInc ? 'background: var(--cb-expense); color:#fff;' : 'background:var(--card); border:1px solid var(--border);'}">Expense (−)</button>
+        <div class="grid grid-cols-3 gap-2">
+          <button onclick="setAddItemType('income')" class="py-2 rounded-xl text-xs font-semibold" style="${addItemType === 'income' ? 'background: var(--cb-income); color:#fff;' : 'background:var(--card); border:1px solid var(--border);'}">Income (+)</button>
+          <button onclick="setAddItemType('expense')" class="py-2 rounded-xl text-xs font-semibold" style="${addItemType === 'expense' ? 'background: var(--cb-expense); color:#fff;' : 'background:var(--card); border:1px solid var(--border);'}">Expense (−)</button>
+          <button onclick="setAddItemType('contribution')" class="py-2 rounded-xl text-xs font-semibold" style="${addItemType === 'contribution' ? 'background: var(--cb-accent); color:#fff;' : 'background:var(--card); border:1px solid var(--border);'}">401(k)+</button>
         </div>
         <div class="space-y-1">
           <label class="text-xs font-semibold text-[var(--muted-foreground)]">Name</label>
@@ -937,7 +980,8 @@
           splitFormulas: importSession.splitFormulas,
         }, uid);
         const inc = items.filter(x => x.type === 'income').reduce((a, b) => a + b.amount, 0);
-        const exp = items.filter(x => x.type !== 'income').reduce((a, b) => a + b.amount, 0);
+        const exp = items.filter(x => x.type === 'expense').reduce((a, b) => a + b.amount, 0);
+        const ctr = items.filter(x => x.type === 'contribution').reduce((a, b) => a + Math.abs(b.amount), 0);
         const subCount = items.reduce((a, b) => a + b.subItems.length, 0);
         const monthText = sc.targetMonth ? formatMonthLabel(sc.targetMonth) : 'Not a month tab';
         return `
@@ -952,6 +996,7 @@
             <div class="text-right shrink-0 text-xs font-semibold tabular">
               <div style="color: var(--cb-income);">+${formatMoney(inc)}</div>
               <div style="color: var(--cb-expense);">−${formatMoney(exp)}</div>
+              ${ctr > 0 ? `<div style="color: var(--cb-accent);">401(k)+ ${fmtCompact(ctr)}</div>` : ''}
             </div>
           </label>`;
       }).join('');
@@ -1212,7 +1257,9 @@
   window.toggleItemTypeFromModal = (id) => {
     const item = getMonthItems(selectedMonth).find(x => x.id === id);
     if (!item) return;
-    item.type = item.type === 'income' ? 'expense' : 'income';
+    if (item.type === 'expense') item.type = 'income';
+    else if (item.type === 'income') { item.type = 'contribution'; item.category = 'savings'; item.amount = Math.abs(Number(item.amount) || 0); }
+    else { item.type = 'expense'; if (item.category === 'savings') item.category = 'other'; }
     saveState();
     render();
   };
@@ -1230,6 +1277,12 @@
     const item = getMonthItems(selectedMonth).find(x => x.id === id);
     if (!item) return;
     item.category = val;
+    if (val === 'savings' && item.type !== 'contribution') {
+      item.type = 'contribution';
+      item.amount = Math.abs(Number(item.amount) || 0);
+    } else if (val !== 'savings' && item.type === 'contribution') {
+      item.type = 'expense';
+    }
     saveState();
     renderContent();
   };
@@ -1237,7 +1290,8 @@
   window.updateItemAmountLive = (id, raw) => {
     const item = getMonthItems(selectedMonth).find(x => x.id === id);
     if (!item) return;
-    item.amount = parseAmountExpression(raw);
+    const parsedVal = parseAmountExpression(raw);
+    item.amount = (item.type === 'contribution' || item.category === 'savings') ? Math.abs(parsedVal) : parsedVal;
     saveState();
     updateSummaryDOM();
   };
@@ -1245,7 +1299,8 @@
   window.commitItemAmount = (id, inputEl) => {
     const item = getMonthItems(selectedMonth).find(x => x.id === id);
     if (!item) return;
-    const val = parseAmountExpression(inputEl.value);
+    const rawVal = parseAmountExpression(inputEl.value);
+    const val = (item.type === 'contribution' || item.category === 'savings') ? Math.abs(rawVal) : rawVal;
     item.amount = val;
     inputEl.value = val === 0 ? '' : String(val);
     saveState();
@@ -1411,9 +1466,9 @@
       id: uid(),
       name,
       type: addItemType,
-      category,
-      amount,
-      history: amount !== 0 ? [{ id: uid(), delta: amount, note: 'Initial', at: new Date().toISOString() }] : [],
+      category: addItemType === 'contribution' ? 'savings' : category,
+      amount: (addItemType === 'contribution' || category === 'savings') ? Math.abs(amount) : amount,
+      history: amount !== 0 ? [{ id: uid(), delta: (addItemType === 'contribution' || category === 'savings') ? Math.abs(amount) : amount, note: 'Initial', at: new Date().toISOString() }] : [],
       subItems: [],
     });
     saveState();

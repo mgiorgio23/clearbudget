@@ -120,7 +120,8 @@ code {
 .max-w-xl { max-width: 36rem; }
 .min-h-full { min-height: 100dvh; }
 .min-w-0 { min-width: 0; }
-.w-2\.5 { width: 0.625rem; } .h-2\.5 { height: 0.625rem; }
+.w-2\.5 { width: 0.625rem; } .h-2 { height: 0.5rem; }
+.h-2\.5 { height: 0.625rem; }
 .w-4 { width: 1rem; } .h-4 { height: 1rem; }
 .w-5 { width: 1.25rem; } .h-5 { height: 1.25rem; }
 .w-8 { width: 2rem; } .h-8 { height: 2rem; }
@@ -135,6 +136,7 @@ code {
 .mt-0\.5 { margin-top: 0.125rem; }
 
 .p-0 { padding: 0; }
+.p-0\.5 { padding: 0.125rem; }
 .p-1 { padding: 0.25rem; }
 .p-1\.5 { padding: 0.375rem; }
 .p-2 { padding: 0.5rem; }
@@ -165,6 +167,7 @@ code {
 .pt-0\.5 { padding-top: 0.125rem; }
 .pt-1 { padding-top: 0.25rem; }
 .pt-1\.5 { padding-top: 0.375rem; }
+.pt-2 { padding-top: 0.5rem; }
 .pt-3 { padding-top: max(0.75rem, env(safe-area-inset-top)); }
 .pb-1\.5 { padding-bottom: 0.375rem; }
 .pb-2\.5 { padding-bottom: 0.625rem; }

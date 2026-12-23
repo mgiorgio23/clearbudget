@@ -153,6 +153,14 @@
     return `${sym}${formatted}`;
   }
 
+  function fmtCompact(val) {
+    const sym = state.currencySymbol || '$';
+    const abs = Math.abs(val);
+    const sign = val < 0 ? '−' : '';
+    if (abs >= 1000) return `${sign}${sym}${(abs / 1000).toFixed(abs >= 10000 ? 0 : 1)}k`;
+    return `${sign}${sym}${Math.round(abs)}`;
+  }
+
   function makeStarterMonth() {
     return STARTER_ITEMS.map(item => ({
       id: uid(),
@@ -209,6 +217,8 @@
   let addItemType = 'expense';
   let adjustSign = 1; // 1 for +, -1 for -
   let expandedSubItems = new Set();
+  let savingsChartMode = 'allocated'; // 'allocated' | 'kept'
+  let breakdownScope = 'all'; // 'all' | 'month'
   let importSession = null; // { fileName, sheets, sheetIndex, mapping, defaultType, groupDuplicates, mode, targetMonth }
   let toastTimer = null;
 
@@ -233,15 +243,36 @@
     const items = getMonthItems(key);
     let income = 0;
     let expense = 0;
+    let savings = 0;
+    let spending = 0;
     for (const item of items) {
       const amt = Number(item.amount) || 0;
-      if (item.type === 'income') income += amt;
-      else expense += amt;
+      if (item.type === 'income') {
+        income += amt;
+      } else {
+        expense += amt;
+        if (item.category === 'savings') savings += amt;
+        else spending += amt;
+      }
     }
+    const r = (n) => Math.round(n * 100) / 100;
+    income = r(income);
+    expense = r(expense);
+    savings = r(savings);
+    spending = r(spending);
+    const net = r(income - expense);
+    const totalKept = r(income - spending);
+    const savingsRate = income > 0 ? Math.round((savings / income) * 1000) / 10 : 0;
+    const keptRate = income > 0 ? Math.round((totalKept / income) * 1000) / 10 : 0;
     return {
-      income: Math.round(income * 100) / 100,
-      expense: Math.round(expense * 100) / 100,
-      net: Math.round((income - expense) * 100) / 100,
+      income,
+      expense,
+      savings,
+      spending,
+      net,
+      totalKept,
+      savingsRate,
+      keptRate,
       count: items.length,
     };
   }
@@ -306,6 +337,10 @@
             <div id="sum-expense" class="text-base font-bold tabular mt-0.5" style="color: var(--cb-expense);">${formatMoney(t.expense)}</div>
           </div>
         </div>
+        <div class="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs tabular">
+          <span class="text-[var(--muted-foreground)]">Saved: <strong id="sum-saved" style="color: var(--cb-accent);">${formatMoney(t.savings)}</strong></span>
+          <span class="text-[var(--muted-foreground)]">Spending: <strong id="sum-spending" class="text-[var(--foreground)]">${formatMoney(t.spending)}</strong></span>
+        </div>
       </section>`;
   }
 
@@ -325,6 +360,10 @@
     if (ratioEl) ratioEl.textContent = t.income > 0 ? `${ratio}% spent` : (t.expense > 0 ? 'No income yet' : 'Ready');
     const barEl = document.getElementById('sum-bar');
     if (barEl) { barEl.style.width = `${ratio}%`; barEl.style.background = barColor; }
+    const savedEl = document.getElementById('sum-saved');
+    if (savedEl) savedEl.textContent = formatMoney(t.savings);
+    const spendEl = document.getElementById('sum-spending');
+    if (spendEl) spendEl.textContent = formatMoney(t.spending);
   }
 
   function renderBudgetView() {
@@ -454,34 +493,152 @@
   }
 
   function renderMonthsView() {
-    const keys = Object.keys(state.months).sort().reverse();
-    if (keys.length === 0) {
+    const keysDesc = Object.keys(state.months).sort().reverse();
+    if (keysDesc.length === 0) {
       return `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-8 text-center text-sm text-[var(--muted-foreground)]">No months tracked yet.</div>`;
     }
 
-    const chartKeys = [...keys].reverse().slice(-6);
-    let maxVal = 1;
-    for (const k of chartKeys) {
-      const t = monthTotals(k);
-      maxVal = Math.max(maxVal, t.income, t.expense);
-    }
+    const keysAsc = [...keysDesc].reverse();
+    const statsAsc = keysAsc.map(k => ({ key: k, label: formatMonthShort(k), ...monthTotals(k) }));
 
-    const barWidth = chartKeys.length > 0 ? Math.floor(260 / chartKeys.length) : 40;
-    const svgBars = chartKeys.map((k, idx) => {
-      const t = monthTotals(k);
-      const xCenter = 28 + idx * (280 / Math.max(1, chartKeys.length)) + (140 / Math.max(1, chartKeys.length));
-      const bw = Math.min(18, Math.max(10, Math.floor(barWidth * 0.36)));
-      const incH = Math.round((t.income / maxVal) * 90);
-      const expH = Math.round((t.expense / maxVal) * 90);
+    // Aggregate Savings KPIs
+    const totalIncome = statsAsc.reduce((a, s) => a + s.income, 0);
+    const totalSavings = statsAsc.reduce((a, s) => a + s.savings, 0);
+    const totalKept = statsAsc.reduce((a, s) => a + s.totalKept, 0);
+    const avgSavings = totalSavings / Math.max(1, statsAsc.length);
+    const savingsRate = totalIncome > 0 ? (totalSavings / totalIncome) * 100 : 0;
+    const keptRate = totalIncome > 0 ? (totalKept / totalIncome) * 100 : 0;
+
+    // 1. Cumulative Savings / Total Kept Area Chart
+    const useKept = savingsChartMode === 'kept';
+    let running = 0;
+    const cumSeries = statsAsc.map(s => {
+      running = Math.round((running + (useKept ? s.totalKept : s.savings)) * 100) / 100;
+      return { key: s.key, label: s.label, val: running };
+    });
+    const cumMin = Math.min(0, ...cumSeries.map(d => d.val));
+    const cumMax = Math.max(1, ...cumSeries.map(d => d.val));
+    const cumSpan = Math.max(1, cumMax - cumMin);
+    const plotL = 48, plotR = 324, plotT = 18, plotB = 108;
+    const plotW = plotR - plotL, plotH = plotB - plotT;
+
+    const cumPts = cumSeries.map((d, i) => {
+      const x = cumSeries.length === 1 ? (plotL + plotR) / 2 : plotL + (i / (cumSeries.length - 1)) * plotW;
+      const y = plotB - ((d.val - cumMin) / cumSpan) * plotH;
+      return { ...d, x, y };
+    });
+    const linePath = cumPts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    const baseZeroY = plotB - ((0 - cumMin) / cumSpan) * plotH;
+    const areaPath = cumPts.length > 1
+      ? `${linePath} L${cumPts[cumPts.length - 1].x.toFixed(1)},${baseZeroY.toFixed(1)} L${cumPts[0].x.toFixed(1)},${baseZeroY.toFixed(1)} Z`
+      : '';
+    const lineColor = useKept ? '#16a34a' : '#0f766e';
+
+    const labelStep = cumPts.length > 6 ? 2 : 1;
+    const cumSvg = `
+      <svg viewBox="0 0 340 132" class="w-full">
+        <defs>
+          <linearGradient id="cb-cum-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${lineColor}" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="${lineColor}" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+        <line x1="${plotL}" y1="${plotT}" x2="${plotR}" y2="${plotT}" stroke="currentColor" opacity="0.1" stroke-dasharray="3,3" />
+        <line x1="${plotL}" y1="${baseZeroY.toFixed(1)}" x2="${plotR}" y2="${baseZeroY.toFixed(1)}" stroke="currentColor" opacity="0.2" />
+        <text x="${plotL - 6}" y="${plotT + 4}" text-anchor="end" font-size="11" fill="currentColor" opacity="0.6">${esc(fmtCompact(cumMax))}</text>
+        <text x="${plotL - 6}" y="${baseZeroY.toFixed(1)}" text-anchor="end" font-size="11" fill="currentColor" opacity="0.6">${esc(fmtCompact(cumMin < 0 ? 0 : cumMin))}</text>
+        ${areaPath ? `<path d="${areaPath}" fill="url(#cb-cum-grad)" />` : ''}
+        ${cumPts.length > 1 ? `<path d="${linePath}" fill="none" stroke="${lineColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />` : ''}
+        ${cumPts.map((p, i) => `
+          <g onclick="openMonth('${p.key}')" style="cursor:pointer;">
+            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4.5" fill="${lineColor}" stroke="var(--card)" stroke-width="1.5" />
+            ${(i % labelStep === 0 || i === cumPts.length - 1) ? `<text x="${p.x.toFixed(1)}" y="126" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.65">${esc(p.label.split(' ')[0])}</text>` : ''}
+          </g>`).join('')}
+      </svg>`;
+
+    // 2. Monthly Savings Bar Chart
+    const mSeries = statsAsc.slice(-8).map(s => ({
+      key: s.key,
+      label: s.label.split(' ')[0],
+      val: useKept ? s.totalKept : s.savings,
+    }));
+    const mMax = Math.max(1, ...mSeries.map(d => Math.abs(d.val)));
+    const hasNeg = mSeries.some(d => d.val < 0);
+    const barTop = 20, barBottom = 104, barRange = barBottom - barTop;
+    const zeroY = hasNeg ? barTop + barRange * 0.65 : barBottom;
+    const slotW = (324 - 16) / Math.max(1, mSeries.length);
+    const mBarW = Math.min(28, Math.max(14, Math.floor(slotW * 0.58)));
+    const mSvgBars = mSeries.map((d, i) => {
+      const cx = 16 + i * slotW + slotW / 2;
+      const magH = (Math.abs(d.val) / mMax) * (hasNeg ? (d.val >= 0 ? zeroY - barTop : barBottom - zeroY) : barRange);
+      const y = d.val >= 0 ? zeroY - magH : zeroY;
+      const color = d.val < 0 ? '#e11d48' : lineColor;
+      const valY = d.val >= 0 ? Math.max(12, y - 4) : Math.min(barBottom + 11, y + magH + 11);
       return `
-        <g onclick="openMonth('${k}')" style="cursor:pointer;">
-          <rect x="${xCenter - bw - 2}" y="${104 - incH}" width="${bw}" height="${Math.max(2, incH)}" rx="4" fill="#16a34a" opacity="0.9"></rect>
-          <rect x="${xCenter + 2}" y="${104 - expH}" width="${bw}" height="${Math.max(2, expH)}" rx="4" fill="#e11d48" opacity="0.9"></rect>
-          <text x="${xCenter}" y="122" text-anchor="middle" font-size="12" fill="currentColor" opacity="0.7">${esc(formatMonthShort(k))}</text>
+        <g onclick="openMonth('${d.key}')" style="cursor:pointer;">
+          <rect x="${(cx - mBarW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${mBarW}" height="${Math.max(2, magH).toFixed(1)}" rx="5" fill="${color}" opacity="0.92"></rect>
+          <text x="${cx.toFixed(1)}" y="${valY.toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="currentColor" opacity="0.72">${esc(fmtCompact(d.val).replace(state.currencySymbol || '$', ''))}</text>
+          <text x="${cx.toFixed(1)}" y="126" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.65">${esc(d.label)}</text>
         </g>`;
     }).join('');
 
-    const cards = keys.map(k => {
+    // 3. Income vs. Expenses Grouped Bar Chart (last 6 months for readability)
+    const chartKeys = statsAsc.slice(-6);
+    let maxVal = 1;
+    for (const s of chartKeys) maxVal = Math.max(maxVal, s.income, s.expense);
+    const barWidth = Math.floor(260 / Math.max(1, chartKeys.length));
+    const svgBars = chartKeys.map((t, idx) => {
+      const xCenter = 28 + idx * (280 / Math.max(1, chartKeys.length)) + (140 / Math.max(1, chartKeys.length));
+      const bw = Math.min(18, Math.max(10, Math.floor(barWidth * 0.36)));
+      const incH = Math.round((t.income / maxVal) * 86);
+      const expH = Math.round((t.expense / maxVal) * 86);
+      return `
+        <g onclick="openMonth('${t.key}')" style="cursor:pointer;">
+          <rect x="${xCenter - bw - 2}" y="${104 - incH}" width="${bw}" height="${Math.max(2, incH)}" rx="4" fill="#16a34a" opacity="0.9"></rect>
+          <rect x="${xCenter + 2}" y="${104 - expH}" width="${bw}" height="${Math.max(2, expH)}" rx="4" fill="#e11d48" opacity="0.9"></rect>
+          <text x="${xCenter}" y="124" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.68">${esc(t.label.split(' ')[0])}</text>
+        </g>`;
+    }).join('');
+
+    // 4. Category Breakdown Horizontal Bars
+    const scopeKeys = breakdownScope === 'month' ? [selectedMonth] : keysAsc;
+    const catTotals = new Map();
+    let catGrandTotal = 0;
+    for (const k of scopeKeys) {
+      for (const it of getMonthItems(k)) {
+        if (it.type !== 'expense') continue;
+        const amt = Number(it.amount) || 0;
+        const catId = it.category || 'other';
+        catTotals.set(catId, (catTotals.get(catId) || 0) + amt);
+        catGrandTotal += amt;
+      }
+    }
+    const catRows = [...catTotals.entries()]
+      .map(([id, total]) => ({ id, total: Math.round(total * 100) / 100, meta: CAT_MAP[id] || CAT_MAP.other }))
+      .filter(c => c.total !== 0)
+      .sort((a, b) => b.total - a.total);
+    const maxCat = Math.max(1, ...catRows.map(c => Math.abs(c.total)));
+    const catHTML = catRows.length === 0
+      ? `<div class="text-xs text-[var(--muted-foreground)] py-2">No expenses logged for this range.</div>`
+      : catRows.map(c => {
+          const pct = catGrandTotal > 0 ? Math.round((c.total / catGrandTotal) * 100) : 0;
+          const barPct = Math.max(3, Math.round((Math.abs(c.total) / maxCat) * 100));
+          return `
+            <div class="space-y-1">
+              <div class="flex items-center justify-between text-xs gap-2">
+                <span class="font-semibold flex items-center gap-1.5 min-w-0">
+                  <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${c.meta.color};"></span>
+                  <span class="truncate">${esc(c.meta.name)}</span>
+                </span>
+                <span class="tabular shrink-0"><strong class="font-bold">${formatMoney(c.total)}</strong> <span class="text-[var(--muted-foreground)]">${pct}%</span></span>
+              </div>
+              <div class="w-full h-2 rounded-full overflow-hidden bg-[var(--background)]">
+                <div class="h-full rounded-full" style="width:${barPct}%; background:${c.meta.color};"></div>
+              </div>
+            </div>`;
+        }).join('');
+
+    const cards = keysDesc.map(k => {
       const t = monthTotals(k);
       const isCur = k === selectedMonth;
       return `
@@ -490,17 +647,72 @@
             <span class="font-bold text-sm">${esc(formatMonthLabel(k))}</span>
             <span class="text-sm font-bold tabular" style="color:${t.net >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(t.net, t.net > 0)}</span>
           </div>
-          <div class="flex items-center gap-3 text-xs tabular text-[var(--muted-foreground)]">
+          <div class="flex items-center flex-wrap gap-2 text-xs tabular text-[var(--muted-foreground)]">
             <span style="color: var(--cb-income);">+${formatMoney(t.income).replace(/^\+/, '')}</span>
             <span>•</span>
             <span style="color: var(--cb-expense);">−${formatMoney(t.expense).replace(/^−/, '')}</span>
-            <span>•</span>
-            <span>${t.count} items</span>
+            ${t.savings !== 0 ? `<span>•</span><span style="color: var(--cb-accent);">Saved ${fmtCompact(t.savings)}</span>` : ''}
           </div>
         </button>`;
     }).join('');
 
+    const modeBtn = (id, label) => {
+      const active = savingsChartMode === id;
+      return `<button onclick="setSavingsChartMode('${id}')" class="px-2.5 py-1 rounded-full text-xs font-semibold transition"
+        style="${active ? 'background: var(--cb-accent); color:#fff;' : 'color: var(--muted-foreground);'}">${label}</button>`;
+    };
+    const scopeBtn = (id, label) => {
+      const active = breakdownScope === id;
+      return `<button onclick="setBreakdownScope('${id}')" class="px-2.5 py-1 rounded-full text-xs font-semibold transition"
+        style="${active ? 'background: var(--cb-accent); color:#fff;' : 'color: var(--muted-foreground);'}">${label}</button>`;
+    };
+
     return `
+      <section class="grid grid-cols-2 gap-2.5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Savings</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-accent);">${formatMoney(totalSavings)}</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">${savingsRate.toFixed(1)}% of income</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">Avg / Month</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-accent);">${formatMoney(avgSavings)}</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">${statsAsc.length} month${statsAsc.length === 1 ? '' : 's'}</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Kept</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color:${totalKept >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(totalKept, totalKept > 0)}</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">${keptRate.toFixed(1)}% retained</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Income</div>
+          <div class="text-lg font-bold tabular mt-0.5" style="color: var(--cb-income);">${formatMoney(totalIncome)}</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5 tabular">Unspent ${fmtCompact(totalIncome - (totalSavings + statsAsc.reduce((a, s) => a + s.spending, 0)))}</div>
+        </div>
+      </section>
+
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <h2 class="text-sm font-bold">${useKept ? 'Cumulative Kept' : 'Cumulative Savings'}</h2>
+          <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
+            ${modeBtn('allocated', 'Savings')}
+            ${modeBtn('kept', 'Total Kept')}
+          </div>
+        </div>
+        <div class="w-full">${cumSvg}</div>
+      </section>
+
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-sm font-bold">${useKept ? 'Monthly Kept' : 'Monthly Savings'}</h2>
+          <span class="text-xs font-semibold tabular" style="color:${lineColor};">${useKept ? 'Income − Living' : 'Savings category'}</span>
+        </div>
+        <svg viewBox="0 0 340 132" class="w-full">
+          <line x1="16" y1="${zeroY.toFixed(1)}" x2="324" y2="${zeroY.toFixed(1)}" stroke="currentColor" opacity="0.18" stroke-width="1"></line>
+          ${mSvgBars}
+        </svg>
+      </section>
+
       <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
         <div class="flex items-center justify-between">
           <h2 class="text-sm font-bold">Income vs. Expenses</h2>
@@ -515,6 +727,17 @@
             ${svgBars}
           </svg>
         </div>
+      </section>
+
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <h2 class="text-sm font-bold">Category Breakdown</h2>
+          <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
+            ${scopeBtn('all', 'All')}
+            ${scopeBtn('month', esc(formatMonthShort(selectedMonth)))}
+          </div>
+        </div>
+        <div class="space-y-2.5">${catHTML}</div>
       </section>
 
       <section class="space-y-2.5">
@@ -927,6 +1150,8 @@
   }
 
   // Actions
+  window.setSavingsChartMode = (mode) => { savingsChartMode = mode; renderContent(); };
+  window.setBreakdownScope = (scope) => { breakdownScope = scope; renderContent(); };
   window.switchTab = (t) => { currentTab = t; render(); };
   window.changeMonth = (delta) => { selectedMonth = shiftMonthKey(selectedMonth, delta); render(); };
   window.jumpToCurrentMonth = () => { selectedMonth = currentMonthKey(); render(); };

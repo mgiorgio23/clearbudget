@@ -20,7 +20,7 @@
  *
  * Optional Cron Trigger (Settings -> Trigger Events -> Cron Triggers):
  *   0 14 * * *       -> runs daily at 6:00 AM PST (14:00 UTC)
- *   */30 * * * *     -> runs every 30 min (safe on Cloudflare free tier & Plaid Trial)
+ *   0,30 * * * *     -> runs every 30 min (safe on Cloudflare free tier & Plaid Trial)
  */
 
 const DEFAULT_ORIGIN = 'https://mgiorgio23.github.io';

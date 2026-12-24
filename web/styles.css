@@ -289,3 +289,41 @@ body.modal-open {
 .h-1\.5 { height: 0.375rem; }
 .items-start { align-items: flex-start; }
 .p-5 { padding: 1.25rem; }
+
+/* Frozen top header + safe-area offsets (v19) */
+.cb-header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 40;
+  background: var(--background-translucent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--border);
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+}
+.cb-main {
+  padding-top: calc(4.25rem + env(safe-area-inset-top));
+  padding-bottom: 1rem;
+}
+.cb-toast {
+  top: calc(4.25rem + env(safe-area-inset-top));
+}
+details.cb-details > summary {
+  list-style: none;
+  cursor: pointer;
+}
+details.cb-details > summary::-webkit-details-marker {
+  display: none;
+}
+details.cb-details[open] .cb-chevron {
+  transform: rotate(180deg);
+}
+.cb-chevron {
+  transition: transform 150ms ease;
+}
+.px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+.py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+.pt-2\.5 { padding-top: 0.625rem; }
+.leading-snug { line-height: 1.35; }

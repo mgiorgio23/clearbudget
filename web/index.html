@@ -18,17 +18,19 @@
 </head>
 <body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
   <div id="app" class="max-w-xl mx-auto min-h-full relative pb-28">
-    <!-- Sticky Header -->
-    <header class="sticky top-0 z-20 bg-[var(--background)]/95 backdrop-blur-md border-b border-[var(--border)] px-4 pt-3 pb-2.5 flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2 min-w-0">
-        <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background: var(--cb-accent);"></span>
-        <h1 id="header-title" class="text-xl font-bold tracking-tight truncate">ClearBudget</h1>
+    <!-- Frozen Top Header -->
+    <header class="cb-header">
+      <div class="max-w-xl mx-auto px-4 pb-2.5 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background: var(--cb-accent);"></span>
+          <h1 id="header-title" class="text-xl font-bold tracking-tight truncate">ClearBudget</h1>
+        </div>
+        <div id="header-actions" class="flex items-center gap-2 shrink-0"></div>
       </div>
-      <div id="header-actions" class="flex items-center gap-2 shrink-0"></div>
     </header>
 
     <!-- Main Content -->
-    <main id="content" class="px-4 py-4 space-y-4"></main>
+    <main id="content" class="cb-main px-4 space-y-4"></main>
 
     <!-- Bottom Tab Bar -->
     <nav class="fixed bottom-0 left-0 right-0 z-30 bg-[var(--background)]/95 backdrop-blur-md border-t border-[var(--border)] safe-pb">
@@ -53,13 +55,14 @@
     </div>
 
     <!-- Toast -->
-    <div id="toast" class="hidden fixed top-16 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full bg-[var(--card)] border border-[var(--border)] shadow-lg text-xs font-semibold"></div>
+    <div id="toast" class="hidden fixed cb-toast left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full bg-[var(--card)] border border-[var(--border)] shadow-lg text-xs font-semibold"></div>
   </div>
 
 <script>
 (() => {
   'use strict';
 
+  const APP_VERSION = 'v19';
   const STORAGE_KEY = 'clearbudget_state_v1';
 
   const CURRENCIES = [
@@ -434,7 +437,7 @@
             <div id="sum-net" class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color:${savColor};">${formatMoney(t.savings, t.savings > 0)}</div>
           </div>
           <div class="text-right shrink-0">
-            <div id="sum-ratio" class="text-xs font-semibold tabular text-[var(--muted-foreground)]">${t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'No income yet' : 'Ready')}</div>
+            <div id="sum-ratio" class="text-xs font-semibold tabular text-[var(--muted-foreground)]">${t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'Spending only' : 'Ready')}</div>
           </div>
         </div>
 
@@ -453,8 +456,8 @@
           </div>
         </div>
         <div class="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs tabular">
-          <span class="text-[var(--muted-foreground)]">${t.income > 0 ? `${ratio}% of income spent` : 'No income yet'}</span>
-          <span class="text-[var(--muted-foreground)]">401(k) / Contrib.: <strong id="sum-contrib" style="color: var(--cb-accent);">${formatMoney(t.contributions)}</strong></span>
+          <span id="sum-spent-note" class="text-[var(--muted-foreground)]">${t.income > 0 ? `${ratio}% of income spent` : `${formatMoney(t.expense)} spent`}</span>
+          <span class="text-[var(--muted-foreground)]">401(k): <strong id="sum-contrib" style="color: var(--cb-accent);">${formatMoney(t.contributions)}</strong></span>
         </div>
       </section>`;
   }
@@ -472,7 +475,9 @@
     const expEl = document.getElementById('sum-expense');
     if (expEl) expEl.textContent = formatMoney(t.expense);
     const ratioEl = document.getElementById('sum-ratio');
-    if (ratioEl) ratioEl.textContent = t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'No income yet' : 'Ready');
+    if (ratioEl) ratioEl.textContent = t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'Spending only' : 'Ready');
+    const spentNoteEl = document.getElementById('sum-spent-note');
+    if (spentNoteEl) spentNoteEl.textContent = t.income > 0 ? `${ratio}% of income spent` : `${formatMoney(t.expense)} spent`;
     const barEl = document.getElementById('sum-bar');
     if (barEl) { barEl.style.width = `${ratio}%`; barEl.style.background = barColor; }
     const contribEl = document.getElementById('sum-contrib');
@@ -508,29 +513,21 @@
 
     const filterPill = (id, label) => {
       const sel = filterType === id;
-      return `<button onclick="setFilter('${id}')" class="px-3 py-1.5 rounded-full text-xs font-semibold transition"
+      return `<button onclick="setFilter('${id}')" class="px-3 py-1.5 rounded-full text-xs font-semibold transition whitespace-nowrap"
         style="${sel ? 'background: var(--cb-accent); color:#fff;' : 'background:var(--card); border:1px solid var(--border);'}">${label}</button>`;
     };
 
-    const actionButtons = `
-      <div class="grid grid-cols-2 gap-2.5">
-        <button onclick="openAddItem('income')" class="py-3 rounded-2xl text-sm font-semibold flex items-center justify-center gap-1.5" style="color: var(--cb-income); background: var(--cb-income-soft);">
-          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>Add Income
-        </button>
-        <button onclick="openAddItem('expense')" class="py-3 rounded-2xl text-sm font-semibold flex items-center justify-center gap-1.5" style="color: var(--cb-expense); background: var(--cb-expense-soft);">
-          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14"/></svg>Add Expense
-        </button>
-      </div>`;
+    const addDefaultType = filterType === 'income' ? 'income' : 'expense';
 
     let listHTML = '';
     if (budgetItems.length === 0) {
       listHTML = `
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center space-y-3">
           <div class="text-base font-semibold">Nothing tracked for ${esc(formatMonthLabel(selectedMonth))}</div>
-          <p class="text-xs text-[var(--muted-foreground)]">Start fresh below or copy your line items from ${esc(formatMonthLabel(prevKey))}.</p>
+          <p class="text-xs text-[var(--muted-foreground)]">Add a line item, copy from ${esc(formatMonthLabel(prevKey))}, or import a spreadsheet.</p>
           <div class="flex flex-wrap justify-center gap-2">
-            ${hasPrevData ? `<button onclick="copyFromPrevMonth()" class="px-4 py-2 rounded-full text-xs font-semibold text-white" style="background: var(--cb-accent);">Copy ${esc(formatMonthShort(prevKey))} Categories</button>` : ''}
-            <button onclick="loadStarterTemplate()" class="px-4 py-2 rounded-full text-xs font-semibold bg-[var(--background)] border border-[var(--border)]">Add Starter Categories</button>
+            ${hasPrevData ? `<button onclick="copyFromPrevMonth()" class="px-4 py-2 rounded-full text-xs font-semibold text-white" style="background: var(--cb-accent);">Copy ${esc(formatMonthShort(prevKey))}</button>` : ''}
+            <button onclick="loadStarterTemplate()" class="px-4 py-2 rounded-full text-xs font-semibold bg-[var(--background)] border border-[var(--border)]">Starter Categories</button>
             <label class="px-4 py-2 rounded-full text-xs font-semibold bg-[var(--background)] border border-[var(--border)] cursor-pointer">
               Import Excel / CSV
               <input type="file" accept=".xlsx,.csv,.tsv,.txt,.numbers,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" onchange="handleSpreadsheetUpload(event)" class="hidden" />
@@ -543,19 +540,19 @@
       listHTML = `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${items.map(renderItemRow).join('')}</div>`;
     }
 
-      const contribSection = `
-        <section class="space-y-2 pt-2">
-          <div class="flex items-center justify-between gap-2 px-0.5">
-            <div>
-              <h2 class="text-sm font-bold">401(k) & Contributions</h2>
-              <p class="text-xs text-[var(--muted-foreground)]">Tracked separately — not subtracted from income</p>
-            </div>
-            <button onclick="openAddItem('contribution')" class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0" style="color: var(--cb-accent); background: var(--cb-accent-soft);">+ Add</button>
+    const contribSection = `
+      <section class="space-y-2 pt-2">
+        <div class="flex items-center justify-between gap-2 px-0.5">
+          <div>
+            <h2 class="text-sm font-bold">401(k) & Contributions</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Tracked separately from expenses</p>
           </div>
-          ${contribItems.length === 0
-            ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl px-3.5 py-3 text-xs text-[var(--muted-foreground)]">No 401(k) or retirement contributions logged for ${esc(formatMonthLabel(selectedMonth))}.</div>`
-            : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${contribItems.map(renderItemRow).join('')}</div>`}
-        </section>`;
+          <button onclick="openAddItem('contribution')" class="px-3 py-1.5 rounded-full text-xs font-semibold shrink-0" style="color: var(--cb-accent); background: var(--cb-accent-soft);">+ Add</button>
+        </div>
+        ${contribItems.length === 0
+          ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl px-3.5 py-3 text-xs text-[var(--muted-foreground)]">No contributions logged for ${esc(formatMonthLabel(selectedMonth))}.</div>`
+          : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${contribItems.map(renderItemRow).join('')}</div>`}
+      </section>`;
 
     const queuedCount = Number(plaidStatus?.queued_count) || 0;
     const queueBanner = queuedCount > 0
@@ -573,13 +570,15 @@
       ${queueBanner}
       ${monthBar}
       ${renderSummaryCardHTML(selectedMonth)}
-      <div class="flex items-center gap-1.5">
-        ${filterPill('all', 'All')}
-        ${filterPill('income', 'Income')}
-        ${filterPill('expense', 'Expenses')}
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5">
+          ${filterPill('all', 'All')}
+          ${filterPill('income', 'Income')}
+          ${filterPill('expense', 'Expenses')}
+        </div>
+        <button onclick="openAddItem('${addDefaultType}')" class="px-3 py-1.5 rounded-full text-xs font-bold text-white shrink-0 whitespace-nowrap" style="background: var(--cb-accent);">+ Add</button>
       </div>
       ${listHTML}
-      ${actionButtons}
       ${contribSection}
     `;
   }
@@ -612,7 +611,9 @@
               <span class="text-sm font-semibold truncate">${esc(item.name)}</span>
             </button>
             ${subs.length > 0 ? `
-              <button onclick="toggleSubItems('${item.id}')" class="px-1.5 py-0.5 rounded-md text-xs font-semibold tabular text-[var(--muted-foreground)] bg-[var(--background)] border border-[var(--border)] shrink-0" aria-label="Toggle sub-items">
+              <button onclick="toggleSubItems('${item.id}')" class="px-1.5 py-0.5 rounded-md text-xs font-semibold tabular shrink-0"
+                style="${isExpanded ? 'color: var(--cb-accent); background: var(--cb-accent-soft);' : 'color: var(--muted-foreground); background: var(--background); border: 1px solid var(--border);'}"
+                aria-label="Toggle sub-items">
                 ${subs.length} ${isExpanded ? '▴' : '▾'}
               </button>` : ''}
           </div>
@@ -628,9 +629,11 @@
           </div>
 
           <button onclick="openAdjustModal('${item.id}', ${isInc ? 1 : -1})"
-            class="w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold shrink-0"
-            style="color:${isInc ? 'var(--cb-income)' : 'var(--cb-accent)'}; background:${isInc ? 'var(--cb-income-soft)' : 'var(--cb-accent-soft)'};"
-            title="Add, subtract, sub-items, or edit">±</button>
+            class="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--muted-foreground)] hover:bg-[var(--background)] shrink-0"
+            aria-label="Details for ${esc(item.name)}"
+            title="Edit, adjust, or view sub-items">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
         </div>
         ${subListHTML}
       </div>`;
@@ -1407,85 +1410,103 @@
             : (canFinishZero ? 'Mark Reviewed & Close' : 'Import 0 Selected')}
         </button>`;
     } else if (activeModal === 'settings') {
+      const hasCreds = !!(plaidCfg.workerUrl && plaidCfg.passcode);
       hdr.innerHTML = `
         <span class="w-10"></span>
         <span class="font-bold text-sm">Settings</span>
         <button onclick="closeModal()" class="text-sm font-bold" style="color: var(--cb-accent);">Done</button>`;
       body.innerHTML = `
-        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2">
           <div class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Currency</div>
           <select onchange="setCurrency(this.value)" class="w-full px-3 py-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none">
             ${CURRENCIES.map(c => `<option value="${c.symbol}" ${state.currencySymbol === c.symbol ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}
           </select>
         </div>
 
-        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-3">
           <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Chase Sync (Plaid)</span>
-            ${plaidStatus?.linked ? `<span class="text-xs font-semibold" style="color: var(--cb-income);">● ${esc(plaidStatus.institution || 'Linked')}</span>` : ''}
-          </div>
-          <p class="text-xs text-[var(--muted-foreground)]">Connects via your private Cloudflare Worker—your Chase password and Plaid secrets never touch this app or GitHub.</p>
-          <input id="plaid-worker-url" type="url" value="${esc(plaidCfg.workerUrl)}" placeholder="https://clearbudget-plaid.you.workers.dev"
-            class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
-          <input id="plaid-passcode" type="password" value="${esc(plaidCfg.passcode)}" placeholder="App Passcode"
-            class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
-          <div class="flex items-center justify-between gap-2 text-xs">
-            <label for="plaid-min-date" class="font-medium text-[var(--muted-foreground)] shrink-0">Only sync on or after</label>
-            <input id="plaid-min-date" type="date" value="${esc(plaidCfg.minDate || '')}" onchange="setPlaidMinDate(this.value)"
-              class="px-2.5 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs focus:outline-none" />
-          </div>
-          <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
-            <input type="checkbox" ${plaidCfg.includePending ? 'checked' : ''} onchange="setPlaidPending(this.checked)" />
-            Include pending charges when syncing
-          </label>
-          <div class="grid grid-cols-2 gap-2">
-            <button onclick="saveAndTestPlaid()" ${plaidBusy ? 'disabled' : ''} class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">Save & Test</button>
+            <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Chase Sync</span>
             ${plaidStatus?.linked
-              ? `<button onclick="runPlaidSync(false)" ${plaidBusy ? 'disabled' : ''} class="py-2 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${plaidBusy ? 'Syncing…' : 'Sync Chase'}</button>`
-              : `<button onclick="startPlaidConnect(false)" ${plaidBusy ? 'disabled' : ''} class="py-2 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${plaidBusy ? 'Opening…' : 'Connect Chase'}</button>`}
+              ? `<span class="text-xs font-semibold" style="color: var(--cb-income);">● ${esc(plaidStatus.institution || 'Linked')}</span>`
+              : `<span class="text-xs font-medium text-[var(--muted-foreground)]">Not linked</span>`}
           </div>
-          ${plaidStatus?.linked ? `
-            <div class="flex items-center justify-between gap-2 pt-1 text-xs">
-              <button onclick="startPlaidConnect(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-verify Chase (Update)</button>
-              <button onclick="runPlaidSync(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-sync History</button>
-            </div>` : ''}
+
+          <div class="grid grid-cols-2 gap-2">
+            ${plaidStatus?.linked
+              ? `<button onclick="runPlaidSync(false)" ${plaidBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${plaidBusy ? 'Syncing…' : 'Sync Chase'}</button>`
+              : `<button onclick="startPlaidConnect(false)" ${plaidBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${plaidBusy ? 'Opening…' : 'Connect Chase'}</button>`}
+            <button onclick="saveAndTestPlaid()" ${plaidBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">Test Connection</button>
+          </div>
+
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] px-3 py-2.5 space-y-2.5">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <label for="plaid-min-date" class="font-medium text-[var(--muted-foreground)] shrink-0">Only sync on/after</label>
+              <input id="plaid-min-date" type="date" value="${esc(plaidCfg.minDate || '')}" onchange="setPlaidMinDate(this.value)"
+                class="px-2 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs focus:outline-none" />
+            </div>
+            <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <input type="checkbox" ${plaidCfg.includePending ? 'checked' : ''} onchange="setPlaidPending(this.checked)" />
+              Include pending charges
+            </label>
+          </div>
+
           ${plaidStatus?.last_cron_sync ? `
-            <div class="text-xs text-[var(--muted-foreground)]">
+            <div class="text-xs text-[var(--muted-foreground)] leading-snug">
               Last daily sync: ${esc(new Date(plaidStatus.last_cron_sync).toLocaleString())}${plaidStatus.last_cron_error ? ` · <span style="color:var(--cb-expense);">${esc(plaidStatus.last_cron_error)}</span>` : ''}
             </div>` : ''}
-          ${(plaidCfg.syncedIds || []).length > 0 ? `
-            <div class="flex items-center justify-between gap-2 pt-1 text-xs text-[var(--muted-foreground)]">
-              <span>${plaidCfg.syncedIds.length} synced ID${plaidCfg.syncedIds.length === 1 ? '' : 's'} remembered</span>
-              <button onclick="resetPlaidSyncedIds()" class="font-semibold underline">Reset IDs</button>
-            </div>` : ''}
+
+          <details class="cb-details border-t border-[var(--border)] pt-2.5" ${hasCreds ? '' : 'open'}>
+            <summary class="flex items-center justify-between gap-2 text-xs font-semibold text-[var(--muted-foreground)]">
+              <span>Connection & Advanced</span>
+              <svg class="w-4 h-4 cb-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+            </summary>
+            <div class="pt-2.5 space-y-2">
+              <input id="plaid-worker-url" type="url" value="${esc(plaidCfg.workerUrl)}" placeholder="Worker URL (https://...workers.dev)"
+                class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+              <input id="plaid-passcode" type="password" value="${esc(plaidCfg.passcode)}" placeholder="App Passcode"
+                class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+              ${plaidStatus?.linked ? `
+                <div class="grid grid-cols-2 gap-2 pt-1">
+                  <button onclick="startPlaidConnect(true)" class="py-2 px-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Re-verify Chase</button>
+                  <button onclick="runPlaidSync(true)" class="py-2 px-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Re-sync History</button>
+                </div>` : ''}
+              ${(plaidCfg.syncedIds || []).length > 0 ? `
+                <div class="flex items-center justify-between gap-2 pt-1 text-xs text-[var(--muted-foreground)]">
+                  <span>${plaidCfg.syncedIds.length} synced ID${plaidCfg.syncedIds.length === 1 ? '' : 's'} saved</span>
+                  <button onclick="resetPlaidSyncedIds()" class="font-semibold underline">Reset IDs</button>
+                </div>` : ''}
+            </div>
+          </details>
         </div>
 
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
-          <div class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Import Spreadsheet</div>
+          <div class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Import & Backup</div>
           <label class="w-full py-2.5 px-3 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer" style="background: var(--cb-accent);">
             Upload Excel (.xlsx) or CSV
             <input type="file" accept=".xlsx,.csv,.tsv,.txt,.numbers,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" onchange="handleSpreadsheetUpload(event)" class="hidden" />
           </label>
-          <p class="text-xs text-[var(--muted-foreground)]">Using <strong>Apple Numbers</strong>? Tap <strong>⋯ → Export → Excel (.xlsx)</strong> or <strong>CSV</strong>, then upload it here.</p>
-        </div>
-
-        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
-          <div class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Data & Backup</div>
           <div class="grid grid-cols-2 gap-2">
-            <button onclick="exportData()" class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Export JSON</button>
+            <button onclick="exportData()" class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Export Backup</button>
             <label class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold text-center cursor-pointer">
-              Import JSON
+              Restore Backup
               <input type="file" accept="application/json" onchange="importData(event)" class="hidden" />
             </label>
           </div>
-          <button onclick="forceRefreshApp()" class="w-full py-2 rounded-xl text-xs font-semibold border border-[var(--border)] hover:bg-[var(--background)]">Check for Update (Keeps Data)</button>
-          <button onclick="clearCurrentMonth()" class="w-full py-2 rounded-xl text-xs font-semibold border border-[var(--border)] hover:bg-[var(--background)]">Zero Out ${esc(formatMonthLabel(selectedMonth))} Amounts</button>
-          <button onclick="resetAllData()" class="w-full py-2 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Reset All Data</button>
+          <p class="text-xs text-[var(--muted-foreground)] leading-snug">Apple Numbers? Tap <strong>⋯ → Export → Excel (.xlsx)</strong> or <strong>CSV</strong> first.</p>
         </div>
 
-        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-1 text-xs">
-          <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Tracked Months</span><span class="font-semibold tabular">${Object.keys(state.months).length}</span></div>
-          <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Storage</span><span class="font-semibold">${storageAvailable ? 'Local device' : 'Session memory'}</span></div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+          <div class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">App & Storage</div>
+          <div class="space-y-1 text-xs pb-1">
+            <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Version</span><span class="font-bold tabular">${esc(APP_VERSION)}</span></div>
+            <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Tracked Months</span><span class="font-semibold tabular">${Object.keys(state.months).length}</span></div>
+            <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Storage</span><span class="font-semibold">${storageAvailable ? 'Local device' : 'Session memory'}</span></div>
+          </div>
+          <button onclick="forceRefreshApp()" class="w-full py-2 rounded-xl text-xs font-semibold bg-[var(--background)] border border-[var(--border)]">Check for Update (Keeps Data)</button>
+          <div class="grid grid-cols-2 gap-2">
+            <button onclick="clearCurrentMonth()" class="py-2 px-2 rounded-xl text-xs font-semibold border border-[var(--border)] hover:bg-[var(--background)]">Zero ${esc(formatMonthShort(selectedMonth))}</button>
+            <button onclick="resetAllData()" class="py-2 px-2 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Reset All Data</button>
+          </div>
         </div>`;
     }
   }

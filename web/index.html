@@ -1229,13 +1229,16 @@
         </button>`;
     } else if (activeModal === 'plaidSyncReview' && plaidSyncSession) {
       const allTx = plaidSyncSession.transactions || [];
+      const accounts = Array.isArray(plaidSyncSession.accounts) ? plaidSyncSession.accounts : [];
       const syncedSet = new Set(plaidCfg.syncedIds || []);
       const fresh = allTx.filter(t => !syncedSet.has(t.transaction_id));
+      const alreadySyncedCount = allTx.length - fresh.length;
       const skippedTransfers = fresh.filter(t => t.is_transfer);
       const activeTx = plaidSyncSession.includeTransfers ? fresh : fresh.filter(t => !t.is_transfer);
       const incTotal = activeTx.filter(t => t.type === 'income').reduce((a, t) => a + t.amount, 0);
       const expTotal = activeTx.filter(t => t.type === 'expense').reduce((a, t) => a + t.amount, 0);
       const monthsTouched = [...new Set(activeTx.map(t => t.month))].sort();
+      const acctSummary = accounts.map(a => `${a.name}${a.mask ? ' ••' + a.mask : ''}`).join(', ');
 
       hdr.innerHTML = `
         <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Close</button>
@@ -1254,6 +1257,10 @@
               <span style="color:var(--cb-expense);">−${formatMoney(expTotal)}</span>
             </span>
           </div>
+          <div class="text-xs text-[var(--muted-foreground)]">
+            Plaid returned <strong>${allTx.length}</strong>${alreadySyncedCount > 0 ? ` · ${alreadySyncedCount} already synced` : ''}${skippedTransfers.length > 0 && !plaidSyncSession.includeTransfers ? ` · ${skippedTransfers.length} transfer${skippedTransfers.length === 1 ? '' : 's'} hidden` : ''}
+          </div>
+          ${acctSummary ? `<div class="text-xs text-[var(--muted-foreground)] truncate">Accounts: ${esc(acctSummary)}</div>` : ''}
           ${monthsTouched.length > 0 ? `<div class="text-xs text-[var(--muted-foreground)]">Months: ${monthsTouched.map(formatMonthShort).join(', ')}</div>` : ''}
           ${skippedTransfers.length > 0 ? `
             <label class="flex items-center gap-2 text-xs font-medium cursor-pointer pt-1">
@@ -1267,12 +1274,24 @@
         </div>
 
         ${activeTx.length === 0
-          ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center text-sm text-[var(--muted-foreground)]">You're all caught up—no new transactions to import!</div>`
+          ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 text-center space-y-2.5">
+              <div class="text-sm font-semibold">${allTx.length === 0 ? 'No posted transactions returned yet' : 'No new transactions to import'}</div>
+              <p class="text-xs text-[var(--muted-foreground)]">
+                ${allTx.length === 0
+                  ? 'Plaid may still be downloading history from Chase (can take 1–2 min after linking), or charges are still pending. Try turning on Include pending or tapping Re-sync History.'
+                  : `${alreadySyncedCount} returned transaction${alreadySyncedCount === 1 ? ' was' : 's were'} already imported or skipped earlier.`}
+              </p>
+              ${allTx.length === 0
+                ? `<button onclick="runPlaidSync(true)" class="px-3.5 py-2 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">Re-sync History</button>`
+                : (alreadySyncedCount > 0
+                  ? `<button onclick="clearSyncedIdsAndReview()" class="px-3.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Show ${alreadySyncedCount} Already-Synced</button>`
+                  : '')}
+            </div>`
           : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">
               ${activeTx.slice(0, 12).map(tx => `
                 <div class="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                   <div class="min-w-0">
-                    <div class="font-semibold truncate">${esc(tx.name)}</div>
+                    <div class="font-semibold truncate">${esc(tx.name)}${tx.pending ? ' <span class="text-[var(--muted-foreground)]">(pending)</span>' : ''}</div>
                     <div class="text-[var(--muted-foreground)]">${esc(tx.date)} · ${esc((CAT_MAP[tx.category] || CAT_MAP.other).name)}</div>
                   </div>
                   <span class="font-bold tabular shrink-0" style="color:${tx.type === 'income' ? 'var(--cb-income)' : 'var(--cb-expense)'};">${tx.type === 'income' ? '+' : '−'}${formatMoney(tx.amount)}</span>
@@ -1296,7 +1315,7 @@
           </select>
         </div>
 
-          <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Chase Sync (Plaid)</span>
             ${plaidStatus?.linked ? `<span class="text-xs font-semibold" style="color: var(--cb-income);">● ${esc(plaidStatus.institution || 'Linked')}</span>` : ''}
@@ -1306,6 +1325,10 @@
             class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
           <input id="plaid-passcode" type="password" value="${esc(plaidCfg.passcode)}" placeholder="App Passcode"
             class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+          <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+            <input type="checkbox" ${plaidCfg.includePending ? 'checked' : ''} onchange="setPlaidPending(this.checked)" />
+            Include pending charges when syncing
+          </label>
           <div class="grid grid-cols-2 gap-2">
             <button onclick="saveAndTestPlaid()" ${plaidBusy ? 'disabled' : ''} class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">Save & Test</button>
             ${plaidStatus?.linked
@@ -1316,6 +1339,11 @@
             <div class="flex items-center justify-between gap-2 pt-1 text-xs">
               <button onclick="startPlaidConnect(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-verify Chase (Update)</button>
               <button onclick="runPlaidSync(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-sync History</button>
+            </div>` : ''}
+          ${(plaidCfg.syncedIds || []).length > 0 ? `
+            <div class="flex items-center justify-between gap-2 pt-1 text-xs text-[var(--muted-foreground)]">
+              <span>${plaidCfg.syncedIds.length} synced ID${plaidCfg.syncedIds.length === 1 ? '' : 's'} remembered</span>
+              <button onclick="resetPlaidSyncedIds()" class="font-semibold underline">Reset IDs</button>
             </div>` : ''}
         </div>
 
@@ -1869,6 +1897,7 @@
       plaidStatus = { ok: true, linked: true, institution: res.institution, last_sync: res.last_sync };
       plaidSyncSession = {
         institution: res.institution || 'Chase',
+        accounts: Array.isArray(res.accounts) ? res.accounts : [],
         transactions: Array.isArray(res.transactions) ? res.transactions : [],
         includeTransfers: false,
         groupByCategory: true,
@@ -1880,6 +1909,27 @@
       plaidBusy = false;
       renderModal();
     }
+  };
+
+  window.setPlaidPending = (val) => {
+    plaidCfg.includePending = !!val;
+    savePlaidCfg();
+  };
+
+  window.resetPlaidSyncedIds = () => {
+    if (!confirm('Forget previously synced transaction IDs? Your budget entries stay untouched, and the next Re-sync History will show all Chase transactions again.')) return;
+    plaidCfg.syncedIds = [];
+    savePlaidCfg();
+    showToast('Synced IDs cleared');
+    renderModal();
+  };
+
+  window.clearSyncedIdsAndReview = () => {
+    if (!plaidSyncSession) return;
+    const batchIds = new Set((plaidSyncSession.transactions || []).map(t => t.transaction_id));
+    plaidCfg.syncedIds = (plaidCfg.syncedIds || []).filter(id => !batchIds.has(id));
+    savePlaidCfg();
+    renderModal();
   };
 
   window.setPlaidSyncOpt = (key, val) => {
@@ -1920,8 +1970,9 @@
         if (!Array.isArray(parent.subItems)) parent.subItems = [];
         parent.subItems.push({ id: uid(), description: desc, amount: tx.amount, at: new Date().toISOString() });
         parent.amount = round2((Number(parent.amount) || 0) + tx.amount);
+        expandedSubItems.add(parent.id);
       } else {
-        list.push({
+        const created = {
           id: uid(),
           name: tx.name,
           type: tx.type,
@@ -1929,7 +1980,9 @@
           amount: tx.amount,
           history: [],
           subItems: [{ id: uid(), description: tx.date, amount: tx.amount, at: new Date().toISOString() }],
-        });
+        };
+        list.push(created);
+        expandedSubItems.add(created.id);
       }
       syncedSet.add(tx.transaction_id);
     }

@@ -328,6 +328,7 @@ export default {
           payload.access_token = stored.access_token;
         } else {
           payload.products = ['transactions'];
+          payload.transactions = { days_requested: 730 };
         }
 
         const data = await plaidPost(env, '/link/token/create', payload);

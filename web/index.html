@@ -310,6 +310,8 @@
     } catch {}
   }
 
+  const DEFAULT_PLAID_MIN_DATE = '2026-12-15';
+
   function loadPlaidCfg() {
     try {
       const raw = localStorage.getItem(PLAID_CFG_KEY);
@@ -321,11 +323,12 @@
             passcode: String(p.passcode || ''),
             syncedIds: Array.isArray(p.syncedIds) ? p.syncedIds : [],
             includePending: !!p.includePending,
+            minDate: typeof p.minDate === 'string' ? p.minDate : DEFAULT_PLAID_MIN_DATE,
           };
         }
       }
     } catch {}
-    return { workerUrl: '', passcode: '', syncedIds: [], includePending: false };
+    return { workerUrl: '', passcode: '', syncedIds: [], includePending: false, minDate: DEFAULT_PLAID_MIN_DATE };
   }
 
   function savePlaidCfg() {
@@ -1289,6 +1292,8 @@
       const expTotal = chosenEntries.filter(e => e.tx.type === 'expense').reduce((a, e) => a + e.tx.amount, 0);
       const monthsTouched = [...new Set(chosenEntries.map(e => e.tx.month))].sort();
       const acctSummary = accounts.map(a => `${a.name}${a.mask ? ' ••' + a.mask : ''}`).join(', ');
+      const hiddenBeforeCutoff = Number(plaidSyncSession.hiddenBeforeCutoff) || 0;
+      const cutoffDate = plaidSyncSession.minDate || '';
       const hasUnreviewed = items.some(e => e.status === 'new' || e.status === 'possible');
       const canFinishZero = chosenEntries.length === 0 && (hasUnreviewed || plaidSyncSession.fromQueue);
 
@@ -1324,7 +1329,7 @@
             </span>
           </div>
           <div class="text-xs text-[var(--muted-foreground)]">
-            ${countNew} new${countPossible > 0 ? ` · ${countPossible} possible match${countPossible === 1 ? '' : 'es'}` : ''}${countDone > 0 ? ` · ${countDone} in budget/skipped` : ''}
+            ${countNew} new${countPossible > 0 ? ` · ${countPossible} possible match${countPossible === 1 ? '' : 'es'}` : ''}${countDone > 0 ? ` · ${countDone} in budget/skipped` : ''}${hiddenBeforeCutoff > 0 ? ` · ${hiddenBeforeCutoff} before ${esc(cutoffDate)} hidden` : ''}
           </div>
           ${acctSummary ? `<div class="text-xs text-[var(--muted-foreground)] truncate">Accounts: ${esc(acctSummary)}</div>` : ''}
           ${monthsTouched.length > 0 ? `<div class="text-xs text-[var(--muted-foreground)]">Months: ${monthsTouched.map(formatMonthShort).join(', ')}</div>` : ''}
@@ -1357,9 +1362,13 @@
 
         ${items.length === 0
           ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 text-center space-y-2.5">
-              <div class="text-sm font-semibold">No posted transactions returned yet</div>
-              <p class="text-xs text-[var(--muted-foreground)]">Plaid may still be downloading history from Chase (can take 1–2 min after linking), or charges are still pending. Try turning on Include pending or tapping Re-sync History.</p>
-              <button onclick="runPlaidSync(true)" class="px-3.5 py-2 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">Re-sync History</button>
+              <div class="text-sm font-semibold">${hiddenBeforeCutoff > 0 ? `No transactions on or after ${esc(cutoffDate)}` : 'No posted transactions returned yet'}</div>
+              <p class="text-xs text-[var(--muted-foreground)]">${hiddenBeforeCutoff > 0
+                ? `${hiddenBeforeCutoff} older Chase transaction${hiddenBeforeCutoff === 1 ? ' was' : 's were'} hidden by your cutoff date. You can change or clear the cutoff in Settings anytime.`
+                : 'Plaid may still be downloading history from Chase (can take 1–2 min after linking), or charges are still pending. Try turning on Include pending or tapping Re-sync History.'}</p>
+              ${hiddenBeforeCutoff > 0 && plaidSyncSession.fromQueue
+                ? `<button onclick="dismissPlaidQueue()" class="px-3.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Clear Banner</button>`
+                : `<button onclick="runPlaidSync(true)" class="px-3.5 py-2 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">Re-sync History</button>`}
             </div>`
           : (filtered.length === 0
             ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 text-center text-xs text-[var(--muted-foreground)]">No transactions in this filter.</div>`
@@ -1421,6 +1430,11 @@
             class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
           <input id="plaid-passcode" type="password" value="${esc(plaidCfg.passcode)}" placeholder="App Passcode"
             class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <label for="plaid-min-date" class="font-medium text-[var(--muted-foreground)] shrink-0">Only sync on or after</label>
+            <input id="plaid-min-date" type="date" value="${esc(plaidCfg.minDate || '')}" onchange="setPlaidMinDate(this.value)"
+              class="px-2.5 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs focus:outline-none" />
+          </div>
           <label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
             <input type="checkbox" ${plaidCfg.includePending ? 'checked' : ''} onchange="setPlaidPending(this.checked)" />
             Include pending charges when syncing
@@ -1929,8 +1943,10 @@
   function readPlaidInputs() {
     const uEl = document.getElementById('plaid-worker-url');
     const pEl = document.getElementById('plaid-passcode');
+    const dEl = document.getElementById('plaid-min-date');
     if (uEl) plaidCfg.workerUrl = uEl.value.trim();
     if (pEl) plaidCfg.passcode = pEl.value.trim();
+    if (dEl) plaidCfg.minDate = String(dEl.value || '').trim();
     savePlaidCfg();
   }
 
@@ -2027,11 +2043,14 @@
 
   function buildPlaidSyncSession(res, fromQueue) {
     const rawTx = Array.isArray(res.transactions) ? res.transactions : [];
+    const minDate = /^\d{4}-\d{2}-\d{2}$/.test(String(plaidCfg.minDate || '')) ? String(plaidCfg.minDate) : '';
+    const eligibleTx = minDate ? rawTx.filter(tx => !tx.date || tx.date >= minDate) : rawTx;
+    const hiddenBeforeCutoff = rawTx.length - eligibleTx.length;
     const inBudgetIds = collectBudgetPlaidIds();
     const syncedSet = new Set(plaidCfg.syncedIds || []);
     const selectedIds = new Set();
 
-    const classified = rawTx.map(tx => {
+    const classified = eligibleTx.map(tx => {
       if (inBudgetIds.has(tx.transaction_id)) {
         return { tx, status: 'in_budget', matchLabel: null };
       }
@@ -2058,6 +2077,8 @@
       transactions: rawTx,
       classified,
       selectedIds,
+      hiddenBeforeCutoff,
+      minDate,
       includeTransfers: false,
       groupByCategory: true,
       fromQueue: !!fromQueue,
@@ -2065,6 +2086,11 @@
       showLimit: 40,
     };
   }
+
+  window.setPlaidMinDate = (val) => {
+    plaidCfg.minDate = String(val || '').trim();
+    savePlaidCfg();
+  };
 
   window.runPlaidSync = async (fullResync) => {
     readPlaidInputs();
@@ -2195,7 +2221,7 @@
     if (!plaidSyncSession) return;
     const fromQueue = !!plaidSyncSession.fromQueue;
     const items = Array.isArray(plaidSyncSession.classified) ? plaidSyncSession.classified : [];
-    const ackIds = items.map(e => e.tx.transaction_id).filter(Boolean);
+    const ackIds = (Array.isArray(plaidSyncSession.transactions) ? plaidSyncSession.transactions : []).map(t => t.transaction_id).filter(Boolean);
     const includeTransfers = !!plaidSyncSession.includeTransfers;
     const selected = plaidSyncSession.selectedIds instanceof Set ? plaidSyncSession.selectedIds : new Set();
     const syncedSet = new Set(plaidCfg.syncedIds || []);

@@ -283,3 +283,9 @@ body.modal-open {
   .sm\:items-center { align-items: center; }
   .sm\:rounded-3xl { border-radius: 1.5rem; }
 }
+
+/* Additional utilities (v16) */
+.w-1\.5 { width: 0.375rem; }
+.h-1\.5 { height: 0.375rem; }
+.items-start { align-items: flex-start; }
+.p-5 { padding: 1.25rem; }

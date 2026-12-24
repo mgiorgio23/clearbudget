@@ -163,6 +163,45 @@ function normalizeTransaction(tx) {
   };
 }
 
+function frequencyMonthlyFactor(freq) {
+  const f = String(freq || 'MONTHLY').toUpperCase();
+  if (f === 'WEEKLY') return 52 / 12;
+  if (f === 'BIWEEKLY') return 26 / 12;
+  if (f === 'SEMI_MONTHLY') return 2;
+  if (f === 'ANNUALLY') return 1 / 12;
+  return 1;
+}
+
+function normalizeRecurringStream(stream, type) {
+  const isIncome = type === 'income';
+  const lastAmt = Math.abs(Number(stream.last_amount?.amount) || 0);
+  const avgAmt = Math.abs(Number(stream.average_amount?.amount) || lastAmt);
+  const freq = String(stream.frequency || 'MONTHLY').toUpperCase();
+  const monthlyEq = Math.round(lastAmt * frequencyMonthlyFactor(freq) * 100) / 100;
+  const pctChange = avgAmt > 0 ? Math.round(((lastAmt - avgAmt) / avgAmt) * 100) : 0;
+  const name = String(stream.merchant_name || stream.description || 'Recurring Item').trim();
+  const category = mapPlaidCategory({
+    personal_finance_category: stream.personal_finance_category,
+    category: stream.category,
+  }, isIncome);
+  return {
+    stream_id: stream.stream_id,
+    name,
+    description: stream.description || name,
+    type,
+    category,
+    frequency: freq,
+    last_amount: Math.round(lastAmt * 100) / 100,
+    average_amount: Math.round(avgAmt * 100) / 100,
+    monthly_equivalent: monthlyEq,
+    price_change_pct: pctChange,
+    is_active: stream.is_active !== false,
+    status: stream.status || 'MATURE',
+    last_date: stream.last_date || null,
+    next_date: stream.predicted_next_date || null,
+  };
+}
+
 function validateRedirectUri(raw, env) {
   if (!raw || typeof raw !== 'string') return undefined;
   try {
@@ -444,6 +483,83 @@ export default {
           await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify(stored));
         }
         return jsonResponse({ ok: true, ...info, last_refresh_at: stored.last_refresh_at || null }, 200, request, env);
+      }
+
+      // POST /recurring — detects recurring bills & subscriptions (included free on Plaid Trial)
+      if (path === '/recurring' && request.method === 'POST') {
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        if (!stored?.access_token) {
+          return jsonResponse({ error: 'No bank account linked yet. Tap Connect Chase first.' }, 400, request, env);
+        }
+        try {
+          const data = await plaidPost(env, '/transactions/recurring/get', {
+            access_token: stored.access_token,
+          });
+          const outflows = (data.outflow_streams || []).map(s => normalizeRecurringStream(s, 'expense'));
+          const inflows = (data.inflow_streams || []).map(s => normalizeRecurringStream(s, 'income'));
+          return jsonResponse({
+            ok: true,
+            pending: false,
+            institution: stored.institution_name || 'Connected Bank',
+            streams: [...outflows, ...inflows],
+            updated_at: new Date().toISOString(),
+          }, 200, request, env);
+        } catch (err) {
+          if (err.plaidCode === 'PRODUCT_NOT_READY') {
+            return jsonResponse({
+              ok: true,
+              pending: true,
+              message: 'Plaid is still analyzing your recurring bills—try again in a few minutes.',
+              streams: [],
+              updated_at: new Date().toISOString(),
+            }, 200, request, env);
+          }
+          throw err;
+        }
+      }
+
+      // POST /balances — fetches real-time account balances & net worth (included free on Plaid Trial)
+      if (path === '/balances' && request.method === 'POST') {
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        if (!stored?.access_token) {
+          return jsonResponse({ error: 'No bank account linked yet. Tap Connect Chase first.' }, 400, request, env);
+        }
+        const data = await plaidPost(env, '/accounts/balance/get', {
+          access_token: stored.access_token,
+        });
+        let assets = 0;
+        let liabilities = 0;
+        const accounts = (data.accounts || []).map(a => {
+          const current = Number(a.balances?.current) || 0;
+          const available = a.balances?.available !== null && a.balances?.available !== undefined ? Number(a.balances.available) : null;
+          const limit = a.balances?.limit !== null && a.balances?.limit !== undefined ? Number(a.balances.limit) : null;
+          const type = String(a.type || '').toLowerCase();
+          if (type === 'credit' || type === 'loan') liabilities += current;
+          else assets += current;
+          return {
+            account_id: a.account_id,
+            name: a.name || a.official_name || 'Account',
+            official_name: a.official_name || null,
+            mask: a.mask || null,
+            type,
+            subtype: a.subtype || null,
+            current: Math.round(current * 100) / 100,
+            available: available !== null ? Math.round(available * 100) / 100 : null,
+            limit: limit !== null ? Math.round(limit * 100) / 100 : null,
+            currency: a.balances?.iso_currency_code || 'USD',
+          };
+        });
+        assets = Math.round(assets * 100) / 100;
+        liabilities = Math.round(liabilities * 100) / 100;
+        return jsonResponse({
+          ok: true,
+          institution: stored.institution_name || 'Connected Bank',
+          accounts,
+          assets,
+          liabilities,
+          net_worth: Math.round((assets - liabilities) * 100) / 100,
+          updated_at: new Date().toISOString(),
+        }, 200, request, env);
       }
 
       // GET /queue — returns transactions parked by the daily Cron Trigger

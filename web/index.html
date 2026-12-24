@@ -34,14 +34,22 @@
 
     <!-- Bottom Tab Bar -->
     <nav class="fixed bottom-0 left-0 right-0 z-30 bg-[var(--background)]/95 backdrop-blur-md border-t border-[var(--border)] safe-pb">
-      <div class="max-w-xl mx-auto grid grid-cols-2 pt-1.5 px-4">
+      <div class="max-w-xl mx-auto grid grid-cols-4 pt-1.5 px-2">
         <button data-tab="budget" onclick="switchTab('budget')" class="tab-btn flex flex-col items-center gap-1 py-1 text-xs font-semibold">
           <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
           <span>Budget</span>
         </button>
+        <button data-tab="bills" onclick="switchTab('bills')" class="tab-btn flex flex-col items-center gap-1 py-1 text-xs font-semibold">
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span>Bills</span>
+        </button>
+        <button data-tab="goals" onclick="switchTab('goals')" class="tab-btn flex flex-col items-center gap-1 py-1 text-xs font-semibold">
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></svg>
+          <span>Goals</span>
+        </button>
         <button data-tab="months" onclick="switchTab('months')" class="tab-btn flex flex-col items-center gap-1 py-1 text-xs font-semibold">
-          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-          <span>Months</span>
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 14 4-4 4 4 5-6"/></svg>
+          <span>Overview</span>
         </button>
       </div>
     </nav>
@@ -62,7 +70,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = 'v20';
+  const APP_VERSION = 'v21';
   const STORAGE_KEY = 'clearbudget_state_v1';
 
   const CURRENCIES = [
@@ -184,12 +192,30 @@
       months: {
         [cur]: makeStarterMonth(),
       },
+      categoryLimits: {},
+      goals: [],
+      recurringManual: [],
+      recurringPlaid: { fetchedAt: null, streams: [], pending: false, message: null },
+      recurringHiddenIds: [],
+      balances: { fetchedAt: null, accounts: [], assets: 0, liabilities: 0, netWorth: 0 },
     };
   }
 
   let storageAvailable = true;
   function migrateState(parsed) {
     let changed = false;
+    if (!parsed.categoryLimits || typeof parsed.categoryLimits !== 'object') { parsed.categoryLimits = {}; changed = true; }
+    if (!Array.isArray(parsed.goals)) { parsed.goals = []; changed = true; }
+    if (!Array.isArray(parsed.recurringManual)) { parsed.recurringManual = []; changed = true; }
+    if (!parsed.recurringPlaid || typeof parsed.recurringPlaid !== 'object') {
+      parsed.recurringPlaid = { fetchedAt: null, streams: [], pending: false, message: null };
+      changed = true;
+    }
+    if (!Array.isArray(parsed.recurringHiddenIds)) { parsed.recurringHiddenIds = []; changed = true; }
+    if (!parsed.balances || typeof parsed.balances !== 'object') {
+      parsed.balances = { fetchedAt: null, accounts: [], assets: 0, liabilities: 0, netWorth: 0 };
+      changed = true;
+    }
     for (const key of Object.keys(parsed.months || {})) {
       const list = parsed.months[key];
       if (!Array.isArray(list)) continue;
@@ -261,8 +287,12 @@
   let currentTab = 'budget';
   let selectedMonth = currentMonthKey();
   let filterType = 'all'; // 'all' | 'income' | 'expense'
-  let activeModal = null; // null | 'adjust' | 'addItem' | 'settings'
+  let activeModal = null; // null | 'adjust' | 'addItem' | 'settings' | 'categoryLimits' | 'billModal' | 'goalModal'
   let adjustingItemId = null;
+  let editingBillId = null;
+  let editingGoalId = null;
+  let plaidBalanceBusy = false;
+  let plaidRecurringBusy = false;
   let addItemType = 'expense';
   let adjustSign = 1; // 1 for +, -1 for -
   let expandedSubItems = new Set();
@@ -410,8 +440,8 @@
   }
 
   function renderHeader() {
-    document.getElementById('header-title').textContent =
-      currentTab === 'budget' ? 'ClearBudget' : 'All Months';
+    const titles = { budget: 'ClearBudget', bills: 'Bills & Subs', goals: 'Savings Goals', months: 'Overview' };
+    document.getElementById('header-title').textContent = titles[currentTab] || 'ClearBudget';
     document.getElementById('header-actions').innerHTML = `
       <button onclick="openSettings()" class="p-2 rounded-xl hover:bg-[var(--card)]" aria-label="Settings">
         <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -420,7 +450,10 @@
 
   function renderContent() {
     const el = document.getElementById('content');
-    el.innerHTML = currentTab === 'budget' ? renderBudgetView() : renderMonthsView();
+    if (currentTab === 'bills') el.innerHTML = renderBillsView();
+    else if (currentTab === 'goals') el.innerHTML = renderGoalsView();
+    else if (currentTab === 'months') el.innerHTML = renderMonthsView();
+    else el.innerHTML = renderBudgetView();
   }
 
   function renderSummaryCardHTML(key) {
@@ -482,6 +515,8 @@
     if (barEl) { barEl.style.width = `${ratio}%`; barEl.style.background = barColor; }
     const contribEl = document.getElementById('sum-contrib');
     if (contribEl) contribEl.textContent = formatMoney(t.contributions);
+    const limEl = document.getElementById('cat-limits-wrap');
+    if (limEl) limEl.innerHTML = renderCategoryLimitsCardHTML(selectedMonth);
   }
 
   function renderBudgetView() {
@@ -570,6 +605,7 @@
       ${queueBanner}
       ${monthBar}
       ${renderSummaryCardHTML(selectedMonth)}
+      <div id="cat-limits-wrap">${renderCategoryLimitsCardHTML(selectedMonth)}</div>
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
           ${filterPill('all', 'All')}
@@ -639,10 +675,343 @@
       </div>`;
   }
 
+  const LIMIT_CATS = ['housing', 'food', 'bills', 'transport', 'fun', 'other'];
+  const GOAL_COLORS = ['#0f766e', '#3b82f6', '#16a34a', '#f97316', '#ec4899', '#6366f1'];
+
+  function freqLabel(freq) {
+    const f = String(freq || 'MONTHLY').toUpperCase();
+    if (f === 'WEEKLY') return 'Weekly';
+    if (f === 'BIWEEKLY') return 'Biweekly';
+    if (f === 'SEMI_MONTHLY') return '2×/month';
+    if (f === 'ANNUALLY') return 'Yearly';
+    return 'Monthly';
+  }
+
+  function freqMonthlyAmount(amount, freq) {
+    const a = Math.abs(Number(amount) || 0);
+    const f = String(freq || 'MONTHLY').toUpperCase();
+    if (f === 'WEEKLY') return a * 52 / 12;
+    if (f === 'BIWEEKLY') return a * 26 / 12;
+    if (f === 'SEMI_MONTHLY') return a * 2;
+    if (f === 'ANNUALLY') return a / 12;
+    return a;
+  }
+
+  function daysUntilDate(dateStr) {
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+    const now = new Date();
+    const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const targetUtc = Date.UTC(y, m - 1, d);
+    return Math.round((targetUtc - todayUtc) / 86400000);
+  }
+
+  function renderCategoryLimitsCardHTML(key) {
+    const limits = state.categoryLimits || {};
+    const activeCats = LIMIT_CATS.filter(id => Number(limits[id]) > 0);
+    if (activeCats.length === 0) {
+      return `
+        <button onclick="openCategoryLimitsModal()" class="w-full bg-[var(--card)] border border-[var(--border)] rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+          <span class="font-semibold text-[var(--muted-foreground)]">Category Limits & Pace Alerts</span>
+          <span class="font-bold" style="color: var(--cb-accent);">Set caps →</span>
+        </button>`;
+    }
+
+    const items = getMonthItems(key);
+    const spentByCat = {};
+    for (const it of items) {
+      if (it.type !== 'expense' || it.category === 'savings') continue;
+      const cid = it.category || 'other';
+      spentByCat[cid] = (spentByCat[cid] || 0) + (Number(it.amount) || 0);
+    }
+
+    const isCur = key === currentMonthKey();
+    const now = new Date();
+    const dayOfMonth = now.getDate();
+    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+
+    const rows = activeCats.map(cid => {
+      const meta = CAT_MAP[cid] || CAT_MAP.other;
+      const cap = Number(limits[cid]);
+      const spent = round2(spentByCat[cid] || 0);
+      const pct = cap > 0 ? Math.min(100, Math.round((spent / cap) * 100)) : 0;
+      const barColor = spent > cap ? '#e11d48' : (pct >= 80 ? '#d97706' : '#16a34a');
+      let paceText = '';
+      if (isCur && dayOfMonth >= 3 && spent > 0) {
+        const projected = Math.round((spent / dayOfMonth) * daysInMonth);
+        if (spent > cap) paceText = `Over by ${formatMoney(spent - cap)}`;
+        else if (projected > cap * 1.05) paceText = `Pace: ${formatMoney(projected)}/mo`;
+      } else if (spent > cap) {
+        paceText = `Over by ${formatMoney(spent - cap)}`;
+      }
+      return `
+        <div class="space-y-1">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-semibold flex items-center gap-1.5 min-w-0">
+              <span class="w-2 h-2 rounded-full shrink-0" style="background:${meta.color};"></span>
+              <span class="truncate">${esc(meta.name)}</span>
+              ${paceText ? `<span class="font-semibold shrink-0" style="color:${spent > cap ? '#e11d48' : '#b45309'};">· ${esc(paceText)}</span>` : ''}
+            </span>
+            <span class="tabular shrink-0 text-[var(--muted-foreground)]"><strong class="text-[var(--foreground)]">${formatMoney(spent)}</strong> / ${formatMoney(cap)}</span>
+          </div>
+          <div class="w-full h-2 rounded-full overflow-hidden bg-[var(--background)]">
+            <div class="h-full rounded-full transition-all duration-300" style="width:${pct}%; background:${barColor};"></div>
+          </div>
+        </div>`;
+    }).join('');
+
+    return `
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Category Limits</span>
+          <button onclick="openCategoryLimitsModal()" class="text-xs font-semibold" style="color: var(--cb-accent);">Edit</button>
+        </div>
+        <div class="space-y-2.5">${rows}</div>
+      </section>`;
+  }
+
+  function renderBillsView() {
+    const hiddenSet = new Set(state.recurringHiddenIds || []);
+    const plaidStreams = (Array.isArray(state.recurringPlaid?.streams) ? state.recurringPlaid.streams : [])
+      .filter(s => !hiddenSet.has(s.stream_id))
+      .map(s => ({ ...s, source: 'plaid' }));
+    const manualStreams = (Array.isArray(state.recurringManual) ? state.recurringManual : [])
+      .map(b => ({
+        stream_id: b.id,
+        name: b.name,
+        type: b.type || 'expense',
+        category: b.category || 'bills',
+        frequency: b.frequency || 'MONTHLY',
+        last_amount: Math.abs(Number(b.amount) || 0),
+        monthly_equivalent: round2(freqMonthlyAmount(b.amount, b.frequency)),
+        price_change_pct: 0,
+        is_active: true,
+        next_date: b.nextDate || null,
+        source: 'manual',
+      }));
+
+    const all = [...manualStreams, ...plaidStreams];
+    const activeBills = all.filter(s => s.type === 'expense' && s.is_active)
+      .sort((a, b) => (a.next_date || '9999-99-99').localeCompare(b.next_date || '9999-99-99'));
+    const recurringIncome = all.filter(s => s.type === 'income' && s.is_active);
+    const inactive = all.filter(s => !s.is_active);
+
+    const monthlyTotal = round2(activeBills.reduce((a, s) => a + (Number(s.monthly_equivalent) || 0), 0));
+    const annualTotal = round2(monthlyTotal * 12);
+    const upcomingCount = activeBills.filter(s => {
+      const d = daysUntilDate(s.next_date);
+      return d !== null && d >= 0 && d <= 30;
+    }).length;
+
+    const renderBillRow = (s) => {
+      const meta = CAT_MAP[s.category] || CAT_MAP.bills;
+      const d = daysUntilDate(s.next_date);
+      let dueLabel = '';
+      if (d === 0) dueLabel = 'Due today';
+      else if (d === 1) dueLabel = 'Due tomorrow';
+      else if (d !== null && d > 1 && d <= 45) dueLabel = `In ${d}d`;
+      else if (s.next_date) dueLabel = s.next_date;
+      const hasHike = s.price_change_pct >= 3;
+      const isManual = s.source === 'manual';
+      return `
+        <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <button onclick="${isManual ? `openBillModal('${esc(s.stream_id)}')` : `addRecurringToMonth('${esc(s.stream_id)}')`}" class="flex items-center gap-2.5 min-w-0 flex-1 text-left">
+            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${s.type === 'income' ? 'var(--cb-income)' : meta.color};"></span>
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <span class="text-sm font-semibold truncate">${esc(s.name)}</span>
+                ${hasHike ? `<span class="px-1.5 py-0.5 rounded-md text-xs font-bold shrink-0" style="color:#b45309; background: rgba(245, 158, 11, 0.16);">+${s.price_change_pct}%</span>` : ''}
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] truncate">
+                ${esc(freqLabel(s.frequency))}${dueLabel ? ` · ${esc(dueLabel)}` : ''}${!isManual ? ' · Chase' : ''}
+              </div>
+            </div>
+          </button>
+          <div class="flex items-center gap-2 shrink-0">
+            <span class="text-sm font-bold tabular" style="color:${s.type === 'income' ? 'var(--cb-income)' : 'var(--cb-expense)'};">${s.type === 'income' ? '+' : ''}${formatMoney(s.last_amount)}</span>
+            ${!isManual ? `<button onclick="dismissPlaidRecurring('${esc(s.stream_id)}')" class="p-1 text-[var(--muted-foreground)]" aria-label="Hide ${esc(s.name)}" title="Hide">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>` : ''}
+          </div>
+        </div>`;
+    };
+
+    const plaidNote = state.recurringPlaid?.pending
+      ? `<div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] px-3.5 py-2.5 text-xs text-[var(--muted-foreground)]">${esc(state.recurringPlaid.message || 'Plaid is still analyzing recurring bills.')}</div>`
+      : '';
+
+    return `
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+        <div class="flex items-end justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-[var(--muted-foreground)]">Monthly Recurring Bills</div>
+            <div class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color: var(--cb-expense);">${formatMoney(monthlyTotal)}</div>
+          </div>
+          <div class="text-right text-xs text-[var(--muted-foreground)] tabular">
+            <div><strong class="text-[var(--foreground)]">${formatMoney(annualTotal)}</strong> / yr</div>
+            <div>${upcomingCount} due in 30d</div>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button onclick="openBillModal(null)" class="py-2.5 px-3 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">+ Add Bill</button>
+          <button onclick="refreshPlaidRecurring()" ${plaidRecurringBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">${plaidRecurringBusy ? 'Detecting…' : (plaidStatus?.linked ? 'Detect from Chase' : 'Link Chase First')}</button>
+        </div>
+        ${state.recurringPlaid?.fetchedAt ? `<div class="text-xs text-[var(--muted-foreground)]">Last checked: ${esc(new Date(state.recurringPlaid.fetchedAt).toLocaleString())}</div>` : ''}
+      </section>
+
+      ${plaidNote}
+
+      <section class="space-y-2">
+        <h2 class="text-sm font-bold px-0.5">Active Bills & Subscriptions (${activeBills.length})</h2>
+        ${activeBills.length === 0
+          ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center space-y-1.5">
+              <div class="text-sm font-semibold">No recurring bills yet</div>
+              <p class="text-xs text-[var(--muted-foreground)]">Tap <strong>Detect from Chase</strong> to auto-find subscriptions, or add one manually.</p>
+            </div>`
+          : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${activeBills.map(renderBillRow).join('')}</div>`}
+        ${activeBills.some(b => b.source === 'plaid') ? `<p class="text-xs text-[var(--muted-foreground)] px-0.5">Tap a Chase row to add it into ${esc(formatMonthShort(selectedMonth))}.</p>` : ''}
+      </section>
+
+      ${recurringIncome.length > 0 ? `
+        <section class="space-y-2 pt-1">
+          <h2 class="text-sm font-bold px-0.5">Recurring Income (${recurringIncome.length})</h2>
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${recurringIncome.map(renderBillRow).join('')}</div>
+        </section>` : ''}
+
+      ${inactive.length > 0 ? `
+        <details class="cb-details bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5">
+          <summary class="flex items-center justify-between text-xs font-semibold text-[var(--muted-foreground)]">
+            <span>Paused / Inactive (${inactive.length})</span>
+            <svg class="w-4 h-4 cb-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="divide-y divide-[var(--border)] pt-2">${inactive.map(renderBillRow).join('')}</div>
+        </details>` : ''}
+    `;
+  }
+
+  function renderGoalsView() {
+    const goals = Array.isArray(state.goals) ? state.goals : [];
+    const totalSaved = round2(goals.reduce((a, g) => a + (Number(g.saved) || 0), 0));
+    const totalTarget = round2(goals.reduce((a, g) => a + (Number(g.target) || 0), 0));
+    const overallPct = totalTarget > 0 ? Math.min(100, Math.round((totalSaved / totalTarget) * 100)) : 0;
+
+    const cards = goals.map(g => {
+      const saved = Math.max(0, Number(g.saved) || 0);
+      const target = Math.max(0, Number(g.target) || 0);
+      const pct = target > 0 ? Math.min(100, Math.round((saved / target) * 100)) : 0;
+      const rem = Math.max(0, round2(target - saved));
+      let perMo = '';
+      if (rem > 0 && g.targetDate && /^\d{4}-\d{2}-\d{2}$/.test(g.targetDate)) {
+        const d = daysUntilDate(g.targetDate);
+        if (d !== null && d > 0) {
+          const monthsLeft = Math.max(1, d / 30.44);
+          perMo = `~${formatMoney(rem / monthsLeft)}/mo`;
+        }
+      }
+      return `
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <button onclick="openGoalModal('${esc(g.id)}')" class="flex items-center gap-2.5 min-w-0 flex-1 text-left">
+              <span class="w-3 h-3 rounded-full shrink-0" style="background:${esc(g.color || '#0f766e')};"></span>
+              <div class="min-w-0">
+                <div class="text-sm font-bold truncate">${esc(g.name)}</div>
+                <div class="text-xs text-[var(--muted-foreground)] truncate">
+                  ${g.targetDate ? `Target ${esc(g.targetDate)}` : 'No target date'}${perMo ? ` · ${esc(perMo)}` : ''}
+                </div>
+              </div>
+            </button>
+            <button onclick="quickDepositGoal('${esc(g.id)}')" class="px-2.5 py-1.5 rounded-xl text-xs font-bold shrink-0" style="color: var(--cb-accent); background: var(--cb-accent-soft);">+ Add</button>
+          </div>
+          <div class="w-full h-2.5 rounded-full overflow-hidden bg-[var(--background)] border border-[var(--border)]">
+            <div class="h-full rounded-full transition-all duration-300" style="width:${pct}%; background:${esc(g.color || '#0f766e')};"></div>
+          </div>
+          <div class="flex items-center justify-between text-xs tabular">
+            <span><strong>${formatMoney(saved)}</strong> <span class="text-[var(--muted-foreground)]">of ${formatMoney(target)}</span></span>
+            <span class="font-bold" style="color:${pct >= 100 ? 'var(--cb-income)' : 'var(--muted-foreground)'};">${pct >= 100 ? 'Done ✓' : `${pct}%`}</span>
+          </div>
+        </div>`;
+    }).join('');
+
+    return `
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+        <div class="flex items-end justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Saved in Goals</div>
+            <div class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color: var(--cb-accent);">${formatMoney(totalSaved)}</div>
+          </div>
+          <div class="text-right text-xs text-[var(--muted-foreground)] tabular">
+            <div><strong class="text-[var(--foreground)]">${overallPct}%</strong> of goal</div>
+            <div>${formatMoney(totalTarget)} target</div>
+          </div>
+        </div>
+        <div class="w-full h-2.5 rounded-full overflow-hidden bg-[var(--background)] border border-[var(--border)]">
+          <div class="h-full rounded-full transition-all duration-300" style="width:${overallPct}%; background: var(--cb-accent);"></div>
+        </div>
+        <button onclick="openGoalModal(null)" class="w-full py-2.5 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">+ New Savings Goal</button>
+      </section>
+
+      ${goals.length === 0
+        ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center space-y-1.5">
+            <div class="text-sm font-semibold">No savings goals yet</div>
+            <p class="text-xs text-[var(--muted-foreground)]">Create sinking funds like Emergency Fund, Vacation, or Car to track progress over time.</p>
+          </div>`
+        : `<div class="space-y-2.5">${cards}</div>`}
+    `;
+  }
+
+  function renderBalancesCardHTML() {
+    const b = state.balances || { accounts: [], assets: 0, liabilities: 0, netWorth: 0, fetchedAt: null };
+    const accounts = Array.isArray(b.accounts) ? b.accounts : [];
+    const netColor = (Number(b.netWorth) || 0) >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)';
+
+    const acctRows = accounts.map(a => {
+      const isDebt = a.type === 'credit' || a.type === 'loan';
+      const utilPct = (a.type === 'credit' && a.limit > 0) ? Math.min(100, Math.round((a.current / a.limit) * 100)) : null;
+      return `
+        <div class="py-2 space-y-1">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <div class="min-w-0">
+              <div class="font-semibold truncate">${esc(a.name)}${a.mask ? ` <span class="text-[var(--muted-foreground)]">••${esc(a.mask)}</span>` : ''}</div>
+              <div class="text-[var(--muted-foreground)]">${esc(a.subtype || a.type || 'Account')}${utilPct !== null ? ` · ${utilPct}% used` : ''}</div>
+            </div>
+            <span class="text-sm font-bold tabular shrink-0" style="color:${isDebt ? 'var(--cb-expense)' : 'var(--cb-income)'};">${isDebt ? '−' : ''}${formatMoney(Math.abs(a.current))}</span>
+          </div>
+          ${utilPct !== null ? `<div class="w-full h-1.5 rounded-full overflow-hidden bg-[var(--background)]"><div class="h-full rounded-full" style="width:${utilPct}%; background:${utilPct >= 30 ? '#d97706' : '#0f766e'};"></div></div>` : ''}
+        </div>`;
+    }).join('');
+
+    return `
+      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Accounts & Net Worth</span>
+          <button onclick="refreshPlaidBalances()" ${plaidBalanceBusy ? 'disabled' : ''} class="text-xs font-semibold disabled:opacity-40" style="color: var(--cb-accent);">${plaidBalanceBusy ? 'Refreshing…' : (accounts.length > 0 ? 'Refresh' : 'Load from Chase')}</button>
+        </div>
+        ${accounts.length === 0
+          ? `<p class="text-xs text-[var(--muted-foreground)]">Tap <strong>Load from Chase</strong> to pull live checking, savings, and credit card balances (free on Plaid Trial).</p>`
+          : `<div class="space-y-2.5">
+              <div class="text-2xl font-bold tabular tracking-tight" style="color:${netColor};">${formatMoney(b.netWorth, b.netWorth > 0)}</div>
+              <div class="grid grid-cols-2 gap-2">
+                <div class="rounded-xl p-2" style="background: var(--cb-income-soft);">
+                  <div class="text-xs text-[var(--muted-foreground)]">Cash / Assets</div>
+                  <div class="text-sm font-bold tabular" style="color: var(--cb-income);">${formatMoney(b.assets)}</div>
+                </div>
+                <div class="rounded-xl p-2" style="background: var(--cb-expense-soft);">
+                  <div class="text-xs text-[var(--muted-foreground)]">Debt / Cards</div>
+                  <div class="text-sm font-bold tabular" style="color: var(--cb-expense);">${formatMoney(b.liabilities)}</div>
+                </div>
+              </div>
+              <div class="divide-y divide-[var(--border)] border-t border-[var(--border)] pt-1">${acctRows}</div>
+              ${b.fetchedAt ? `<div class="text-xs text-[var(--muted-foreground)]">Updated ${esc(new Date(b.fetchedAt).toLocaleString())}</div>` : ''}
+            </div>`}
+      </section>`;
+  }
+
   function renderMonthsView() {
     const keysDesc = Object.keys(state.months).sort().reverse();
     if (keysDesc.length === 0) {
-      return `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-8 text-center text-sm text-[var(--muted-foreground)]">No months tracked yet.</div>`;
+      return `
+        ${renderBalancesCardHTML()}
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-8 text-center text-sm text-[var(--muted-foreground)]">No months tracked yet.</div>`;
     }
 
     const keysAsc = [...keysDesc].reverse();
@@ -815,6 +1184,7 @@
     };
 
     return `
+      ${renderBalancesCardHTML()}
       <section class="grid grid-cols-2 gap-2.5">
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
           <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Savings</div>
@@ -1409,6 +1779,112 @@
             ? `Import ${chosenEntries.length} Selected`
             : (canFinishZero ? 'Mark Reviewed & Close' : 'Import 0 Selected')}
         </button>`;
+    } else if (activeModal === 'categoryLimits') {
+      const limits = state.categoryLimits || {};
+      hdr.innerHTML = `
+        <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Cancel</button>
+        <span class="font-bold text-sm">Category Limits</span>
+        <button onclick="saveCategoryLimits()" class="px-3 py-1.5 rounded-full text-xs font-bold text-white" style="background: var(--cb-accent);">Save</button>`;
+      body.innerHTML = `
+        <p class="text-xs text-[var(--muted-foreground)]">Set monthly spending caps. Leave blank to hide a category from limits.</p>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">
+          ${LIMIT_CATS.map(cid => {
+            const meta = CAT_MAP[cid] || CAT_MAP.other;
+            const val = Number(limits[cid]) > 0 ? String(Number(limits[cid])) : '';
+            return `
+              <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <span class="flex items-center gap-2 text-sm font-semibold">
+                  <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${meta.color};"></span>
+                  ${esc(meta.name)}
+                </span>
+                <div class="flex items-center gap-1 rounded-lg bg-[var(--background)] border border-[var(--border)] px-2 shrink-0" style="width: 7.5rem;">
+                  <span class="text-xs text-[var(--muted-foreground)]">${esc(state.currencySymbol || '$')}</span>
+                  <input id="limit-${cid}" type="text" inputmode="decimal" value="${esc(val)}" placeholder="No cap"
+                    class="w-full py-1.5 text-sm font-bold tabular text-right bg-transparent focus:outline-none" />
+                </div>
+              </div>`;
+          }).join('')}
+        </div>
+        <button onclick="saveCategoryLimits()" class="w-full py-3 rounded-2xl text-white font-bold text-sm" style="background: var(--cb-accent);">Save Limits</button>`;
+    } else if (activeModal === 'billModal') {
+      const existing = editingBillId ? (state.recurringManual || []).find(b => b.id === editingBillId) : null;
+      hdr.innerHTML = `
+        <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Cancel</button>
+        <span class="font-bold text-sm">${existing ? 'Edit Bill' : 'New Recurring Bill'}</span>
+        <button onclick="submitBill()" class="px-3 py-1.5 rounded-full text-xs font-bold text-white" style="background: var(--cb-accent);">Save</button>`;
+      body.innerHTML = `
+        <div class="space-y-1">
+          <label class="text-xs font-semibold text-[var(--muted-foreground)]">Name</label>
+          <input id="bill-name" type="text" value="${esc(existing?.name || '')}" placeholder="e.g. Netflix, Spotify, Rent"
+            class="w-full px-3 py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm focus:outline-none" />
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <div class="space-y-1">
+            <label class="text-xs font-semibold text-[var(--muted-foreground)]">Amount</label>
+            <input id="bill-amount" type="text" inputmode="decimal" value="${existing ? esc(String(existing.amount)) : ''}" placeholder="0.00"
+              class="w-full px-3 py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm font-bold tabular focus:outline-none" />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-semibold text-[var(--muted-foreground)]">Frequency</label>
+            <select id="bill-freq" class="w-full px-3 py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm focus:outline-none">
+              ${[['MONTHLY','Monthly'],['ANNUALLY','Yearly'],['BIWEEKLY','Biweekly'],['WEEKLY','Weekly'],['SEMI_MONTHLY','2×/month']].map(([v, l]) => `<option value="${v}" ${(existing?.frequency || 'MONTHLY') === v ? 'selected' : ''}>${l}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <div class="space-y-1">
+            <label class="text-xs font-semibold text-[var(--muted-foreground)]">Category</label>
+            <select id="bill-cat" class="w-full px-3 py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm focus:outline-none">
+              ${CATEGORIES.filter(c => c.id !== 'savings').map(c => `<option value="${c.id}" ${(existing?.category || 'bills') === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-semibold text-[var(--muted-foreground)]">Next Due (opt.)</label>
+            <input id="bill-next" type="date" value="${esc(existing?.nextDate || '')}"
+              class="w-full px-2.5 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm focus:outline-none" />
+          </div>
+        </div>
+        <button onclick="submitBill()" class="w-full py-3 rounded-2xl text-white font-bold text-sm" style="background: var(--cb-accent);">${existing ? 'Save Changes' : 'Add Bill'}</button>
+        ${existing ? `<button onclick="deleteBill('${esc(existing.id)}')" class="w-full py-2.5 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Delete Bill</button>` : ''}`;
+    } else if (activeModal === 'goalModal') {
+      const existing = editingGoalId ? (state.goals || []).find(g => g.id === editingGoalId) : null;
+      const selColor = existing?.color || GOAL_COLORS[0];
+      hdr.innerHTML = `
+        <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Cancel</button>
+        <span class="font-bold text-sm">${existing ? 'Edit Goal' : 'New Savings Goal'}</span>
+        <button onclick="submitGoal()" class="px-3 py-1.5 rounded-full text-xs font-bold text-white" style="background: var(--cb-accent);">Save</button>`;
+      body.innerHTML = `
+        <div class="space-y-1">
+          <label class="text-xs font-semibold text-[var(--muted-foreground)]">Goal Name</label>
+          <input id="goal-name" type="text" value="${esc(existing?.name || '')}" placeholder="e.g. Emergency Fund, Vacation"
+            class="w-full px-3 py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm focus:outline-none" />
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <div class="space-y-1">
+            <label class="text-xs font-semibold text-[var(--muted-foreground)]">Target Amount</label>
+            <input id="goal-target" type="text" inputmode="decimal" value="${existing ? esc(String(existing.target)) : ''}" placeholder="5000"
+              class="w-full px-3 py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm font-bold tabular focus:outline-none" />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-semibold text-[var(--muted-foreground)]">Saved So Far</label>
+            <input id="goal-saved" type="text" inputmode="decimal" value="${existing ? esc(String(existing.saved || 0)) : '0'}" placeholder="0"
+              class="w-full px-3 py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm font-bold tabular focus:outline-none" />
+          </div>
+        </div>
+        <div class="space-y-1">
+          <label class="text-xs font-semibold text-[var(--muted-foreground)]">Target Date (optional)</label>
+          <input id="goal-date" type="date" value="${esc(existing?.targetDate || '')}"
+            class="w-full px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm focus:outline-none" />
+        </div>
+        <div class="space-y-1">
+          <label class="text-xs font-semibold text-[var(--muted-foreground)]">Color</label>
+          <div class="flex items-center gap-2.5">
+            ${GOAL_COLORS.map(c => `<button type="button" onclick="selectGoalColor('${c}')" data-goal-color="${c}" class="w-8 h-8 rounded-full border" style="background:${c}; border-color:${selColor === c ? 'var(--foreground)' : 'transparent'}; border-width:${selColor === c ? '2.5px' : '1px'};"></button>`).join('')}
+          </div>
+          <input id="goal-color" type="hidden" value="${esc(selColor)}" />
+        </div>
+        <button onclick="submitGoal()" class="w-full py-3 rounded-2xl text-white font-bold text-sm" style="background: var(--cb-accent);">${existing ? 'Save Changes' : 'Create Goal'}</button>
+        ${existing ? `<button onclick="deleteGoal('${esc(existing.id)}')" class="w-full py-2.5 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Delete Goal</button>` : ''}`;
     } else if (activeModal === 'settings') {
       const hasCreds = !!(plaidCfg.workerUrl && plaidCfg.passcode);
       hdr.innerHTML = `
@@ -2370,6 +2846,228 @@
       if (document.visibilityState === 'visible') refreshPlaidHealthSilent();
     });
   }
+
+  // Category Limits handlers (#3)
+  window.openCategoryLimitsModal = () => {
+    activeModal = 'categoryLimits';
+    renderModal();
+  };
+
+  window.saveCategoryLimits = () => {
+    const next = {};
+    for (const cid of LIMIT_CATS) {
+      const el = document.getElementById(`limit-${cid}`);
+      const raw = el ? el.value.trim() : '';
+      if (!raw) continue;
+      const val = parseAmountExpression(raw);
+      if (Number.isFinite(val) && val > 0) next[cid] = round2(val);
+    }
+    state.categoryLimits = next;
+    saveState();
+    activeModal = null;
+    showToast('Limits saved');
+    renderModal();
+    renderContent();
+  };
+
+  // Recurring Bills & Subscriptions handlers (#1)
+  window.openBillModal = (id) => {
+    editingBillId = id || null;
+    activeModal = 'billModal';
+    renderModal();
+  };
+
+  window.submitBill = () => {
+    const name = (document.getElementById('bill-name')?.value || '').trim();
+    const amt = Math.abs(parseAmountExpression(document.getElementById('bill-amount')?.value || '0'));
+    const freq = document.getElementById('bill-freq')?.value || 'MONTHLY';
+    const cat = document.getElementById('bill-cat')?.value || 'bills';
+    const nextDate = (document.getElementById('bill-next')?.value || '').trim();
+    if (!name) { showToast('Enter a bill name'); return; }
+    if (!Number.isFinite(amt) || amt <= 0) { showToast('Enter an amount > 0'); return; }
+    if (!Array.isArray(state.recurringManual)) state.recurringManual = [];
+    if (editingBillId) {
+      const target = state.recurringManual.find(b => b.id === editingBillId);
+      if (target) {
+        target.name = name;
+        target.amount = round2(amt);
+        target.frequency = freq;
+        target.category = cat;
+        target.nextDate = nextDate;
+      }
+    } else {
+      state.recurringManual.push({ id: uid(), name, amount: round2(amt), frequency: freq, category: cat, nextDate, type: 'expense' });
+    }
+    editingBillId = null;
+    activeModal = null;
+    saveState();
+    showToast('Bill saved');
+    renderModal();
+    renderContent();
+  };
+
+  window.deleteBill = (id) => {
+    state.recurringManual = (state.recurringManual || []).filter(b => b.id !== id);
+    editingBillId = null;
+    activeModal = null;
+    saveState();
+    showToast('Bill deleted');
+    renderModal();
+    renderContent();
+  };
+
+  window.refreshPlaidRecurring = async () => {
+    if (!plaidStatus?.linked) {
+      activeModal = 'settings';
+      renderModal();
+      return;
+    }
+    if (!window.ClearBudgetPlaid) { showToast('Plaid client still loading'); return; }
+    plaidRecurringBusy = true;
+    renderContent();
+    try {
+      const res = await window.ClearBudgetPlaid.getRecurring(plaidCfg);
+      state.recurringPlaid = {
+        fetchedAt: res.updated_at || new Date().toISOString(),
+        streams: Array.isArray(res.streams) ? res.streams : [],
+        pending: !!res.pending,
+        message: res.message || null,
+      };
+      saveState();
+      showToast(res.pending ? 'Still analyzing bills…' : `Found ${state.recurringPlaid.streams.length} recurring item${state.recurringPlaid.streams.length === 1 ? '' : 's'}`);
+    } catch (err) {
+      const msg = err.status === 404
+        ? 'Update your Cloudflare Worker code (worker/plaid-sync.js) to enable live recurring bill detection.'
+        : (err.message || 'Could not detect recurring bills');
+      alert(msg);
+    } finally {
+      plaidRecurringBusy = false;
+      renderContent();
+    }
+  };
+
+  window.addRecurringToMonth = (streamId) => {
+    const stream = (state.recurringPlaid?.streams || []).find(s => s.stream_id === streamId);
+    if (!stream) return;
+    if (!confirm(`Add "${stream.name}" (${formatMoney(stream.last_amount)}) to ${formatMonthLabel(selectedMonth)}?`)) return;
+    const list = ensureMonth(selectedMonth);
+    const catMeta = CAT_MAP[stream.category] || CAT_MAP.bills;
+    const itemType = stream.type === 'income' ? 'income' : 'expense';
+    let parent = list.find(it => it.type === itemType && it.category === stream.category);
+    if (!parent) {
+      parent = { id: uid(), name: itemType === 'income' ? 'Income' : catMeta.name, type: itemType, category: stream.category, amount: 0, history: [], subItems: [] };
+      list.push(parent);
+    }
+    if (!Array.isArray(parent.subItems)) parent.subItems = [];
+    parent.subItems.push({ id: uid(), description: `${stream.name} (Recurring)`, amount: stream.last_amount, at: new Date().toISOString() });
+    parent.amount = round2((Number(parent.amount) || 0) + stream.last_amount);
+    expandedSubItems.add(parent.id);
+    saveState();
+    showToast(`Added to ${formatMonthShort(selectedMonth)}`);
+  };
+
+  window.dismissPlaidRecurring = (streamId) => {
+    if (!Array.isArray(state.recurringHiddenIds)) state.recurringHiddenIds = [];
+    if (!state.recurringHiddenIds.includes(streamId)) state.recurringHiddenIds.push(streamId);
+    saveState();
+    showToast('Hidden');
+    renderContent();
+  };
+
+  // Savings Goals handlers (#6)
+  window.openGoalModal = (id) => {
+    editingGoalId = id || null;
+    activeModal = 'goalModal';
+    renderModal();
+  };
+
+  window.selectGoalColor = (color) => {
+    const inp = document.getElementById('goal-color');
+    if (inp) inp.value = color;
+    document.querySelectorAll('[data-goal-color]').forEach(btn => {
+      const sel = btn.dataset.goalColor === color;
+      btn.style.borderColor = sel ? 'var(--foreground)' : 'transparent';
+      btn.style.borderWidth = sel ? '2.5px' : '1px';
+    });
+  };
+
+  window.submitGoal = () => {
+    const name = (document.getElementById('goal-name')?.value || '').trim();
+    const target = Math.max(0, parseAmountExpression(document.getElementById('goal-target')?.value || '0'));
+    const saved = Math.max(0, parseAmountExpression(document.getElementById('goal-saved')?.value || '0'));
+    const targetDate = (document.getElementById('goal-date')?.value || '').trim();
+    const color = document.getElementById('goal-color')?.value || GOAL_COLORS[0];
+    if (!name) { showToast('Enter a goal name'); return; }
+    if (!Number.isFinite(target) || target <= 0) { showToast('Enter a target > 0'); return; }
+    if (!Array.isArray(state.goals)) state.goals = [];
+    if (editingGoalId) {
+      const g = state.goals.find(x => x.id === editingGoalId);
+      if (g) { g.name = name; g.target = round2(target); g.saved = round2(saved); g.targetDate = targetDate; g.color = color; }
+    } else {
+      state.goals.push({ id: uid(), name, target: round2(target), saved: round2(saved), targetDate, color });
+    }
+    editingGoalId = null;
+    activeModal = null;
+    saveState();
+    showToast('Goal saved');
+    renderModal();
+    renderContent();
+  };
+
+  window.quickDepositGoal = (id) => {
+    const g = (state.goals || []).find(x => x.id === id);
+    if (!g) return;
+    const raw = prompt(`Add to "${g.name}" (use negative to withdraw):`, '100');
+    if (raw === null) return;
+    const delta = parseAmountExpression(raw);
+    if (!Number.isFinite(delta) || delta === 0) return;
+    g.saved = round2(Math.max(0, (Number(g.saved) || 0) + delta));
+    saveState();
+    showToast(`${delta >= 0 ? 'Added' : 'Withdrew'} ${formatMoney(Math.abs(delta))}`);
+    renderContent();
+  };
+
+  window.deleteGoal = (id) => {
+    state.goals = (state.goals || []).filter(g => g.id !== id);
+    editingGoalId = null;
+    activeModal = null;
+    saveState();
+    showToast('Goal deleted');
+    renderModal();
+    renderContent();
+  };
+
+  // Balances & Net Worth handler (#2)
+  window.refreshPlaidBalances = async () => {
+    if (!plaidStatus?.linked) {
+      activeModal = 'settings';
+      renderModal();
+      return;
+    }
+    if (!window.ClearBudgetPlaid) { showToast('Plaid client still loading'); return; }
+    plaidBalanceBusy = true;
+    renderContent();
+    try {
+      const res = await window.ClearBudgetPlaid.getBalances(plaidCfg);
+      state.balances = {
+        fetchedAt: res.updated_at || new Date().toISOString(),
+        accounts: Array.isArray(res.accounts) ? res.accounts : [],
+        assets: Number(res.assets) || 0,
+        liabilities: Number(res.liabilities) || 0,
+        netWorth: Number(res.net_worth) || 0,
+      };
+      saveState();
+      showToast('Balances updated');
+    } catch (err) {
+      const msg = err.status === 404
+        ? 'Update your Cloudflare Worker code (worker/plaid-sync.js) to enable live balance refresh.'
+        : (err.message || 'Could not load balances');
+      alert(msg);
+    } finally {
+      plaidBalanceBusy = false;
+      renderContent();
+    }
+  };
 
   window.exportData = () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });

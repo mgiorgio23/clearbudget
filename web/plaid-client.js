@@ -136,6 +136,14 @@
     return callWorker(cfg, '/queue/ack', 'POST', clearAll ? { clear_all: true } : { ids: ids || [] });
   }
 
+  async function getRecurring(cfg) {
+    return callWorker(cfg, '/recurring', 'POST', {});
+  }
+
+  async function getBalances(cfg) {
+    return callWorker(cfg, '/balances', 'POST', {});
+  }
+
   async function resetCursor(cfg) {
     return callWorker(cfg, '/reset-cursor', 'POST', {});
   }
@@ -157,6 +165,8 @@
     syncTransactions,
     getQueue,
     ackQueue,
+    getRecurring,
+    getBalances,
     resetCursor,
     hasOAuthRedirect,
     clearOAuthParams,

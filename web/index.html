@@ -285,10 +285,30 @@
   }
   let importSession = null; // { fileName, sheets, sheetIndex, mapping, defaultType, groupDuplicates, mode, targetMonth }
   const PLAID_CFG_KEY = 'clearbudget_plaid_cfg_v1';
+  const PLAID_STATUS_KEY = 'clearbudget_plaid_status_v1';
   let plaidCfg = loadPlaidCfg();
-  let plaidStatus = null; // { ok, env, linked, institution, last_sync }
+  let plaidStatus = loadPlaidStatus(); // { ok, env, linked, institution, last_sync, queued_count, last_cron_sync, last_cron_error }
   let plaidBusy = false;
-  let plaidSyncSession = null; // { transactions, includeTransfers, groupByCategory, institution }
+  let plaidSyncSession = null; // { transactions, accounts, includeTransfers, groupByCategory, institution, fromQueue }
+
+  function loadPlaidStatus() {
+    try {
+      const raw = localStorage.getItem(PLAID_STATUS_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') return p;
+      }
+    } catch {}
+    return null;
+  }
+
+  function savePlaidStatus(status) {
+    plaidStatus = status || null;
+    try {
+      if (plaidStatus) localStorage.setItem(PLAID_STATUS_KEY, JSON.stringify(plaidStatus));
+      else localStorage.removeItem(PLAID_STATUS_KEY);
+    } catch {}
+  }
 
   function loadPlaidCfg() {
     try {
@@ -535,8 +555,20 @@
             : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${contribItems.map(renderItemRow).join('')}</div>`}
         </section>`;
 
+    const queuedCount = Number(plaidStatus?.queued_count) || 0;
+    const queueBanner = queuedCount > 0
+      ? `<div class="rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2" style="background: var(--cb-accent-soft); border: 1px solid var(--cb-accent);">
+          <div class="min-w-0">
+            <div class="text-xs font-bold" style="color: var(--cb-accent);">${queuedCount} new Chase transaction${queuedCount === 1 ? '' : 's'} ready</div>
+            <div class="text-xs text-[var(--muted-foreground)] truncate">From daily auto-sync</div>
+          </div>
+          <button onclick="openPlaidQueueReview()" ${plaidBusy ? 'disabled' : ''} class="px-3 py-1.5 rounded-full text-xs font-bold text-white shrink-0 disabled:opacity-40" style="background: var(--cb-accent);">Review</button>
+        </div>`
+      : '';
+
     return `
       ${storageNotice}
+      ${queueBanner}
       ${monthBar}
       ${renderSummaryCardHTML(selectedMonth)}
       <div class="flex items-center gap-1.5">
@@ -1283,9 +1315,10 @@
               </p>
               ${allTx.length === 0
                 ? `<button onclick="runPlaidSync(true)" class="px-3.5 py-2 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">Re-sync History</button>`
-                : (alreadySyncedCount > 0
-                  ? `<button onclick="clearSyncedIdsAndReview()" class="px-3.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Show ${alreadySyncedCount} Already-Synced</button>`
-                  : '')}
+                : `<div class="flex flex-wrap justify-center gap-2">
+                    ${alreadySyncedCount > 0 ? `<button onclick="clearSyncedIdsAndReview()" class="px-3.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Show ${alreadySyncedCount} Already-Synced</button>` : ''}
+                    ${plaidSyncSession.fromQueue ? `<button onclick="dismissPlaidQueue()" class="px-3.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Clear Banner</button>` : ''}
+                  </div>`}
             </div>`
           : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">
               ${activeTx.slice(0, 12).map(tx => `
@@ -1339,6 +1372,10 @@
             <div class="flex items-center justify-between gap-2 pt-1 text-xs">
               <button onclick="startPlaidConnect(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-verify Chase (Update)</button>
               <button onclick="runPlaidSync(true)" class="font-semibold underline text-[var(--muted-foreground)]">Re-sync History</button>
+            </div>` : ''}
+          ${plaidStatus?.last_cron_sync ? `
+            <div class="text-xs text-[var(--muted-foreground)]">
+              Last daily sync: ${esc(new Date(plaidStatus.last_cron_sync).toLocaleString())}${plaidStatus.last_cron_error ? ` · <span style="color:var(--cb-expense);">${esc(plaidStatus.last_cron_error)}</span>` : ''}
             </div>` : ''}
           ${(plaidCfg.syncedIds || []).length > 0 ? `
             <div class="flex items-center justify-between gap-2 pt-1 text-xs text-[var(--muted-foreground)]">
@@ -1841,14 +1878,15 @@
     renderModal();
     try {
       const status = await window.ClearBudgetPlaid.checkHealth(plaidCfg);
-      plaidStatus = status;
+      savePlaidStatus(status);
       showToast(status.linked ? `Connected: ${status.institution}` : 'Worker OK — ready to connect');
     } catch (err) {
-      plaidStatus = null;
+      savePlaidStatus(null);
       alert(err.message || 'Could not reach Worker');
     } finally {
       plaidBusy = false;
       renderModal();
+      render();
     }
   };
 
@@ -1863,9 +1901,9 @@
         onSuccess: async (metadata) => {
           plaidBusy = false;
           try {
-            plaidStatus = await window.ClearBudgetPlaid.checkHealth(plaidCfg);
+            savePlaidStatus(await window.ClearBudgetPlaid.checkHealth(plaidCfg));
           } catch {
-            plaidStatus = { ok: true, linked: true, institution: metadata?.institution?.name || 'Chase' };
+            savePlaidStatus({ ok: true, linked: true, institution: metadata?.institution?.name || 'Chase' });
           }
           showToast(isUpdate ? 'Chase re-verified!' : 'Chase connected!');
           renderModal();
@@ -1894,13 +1932,21 @@
         fullResync: !!fullResync,
         includePending: !!plaidCfg.includePending,
       });
-      plaidStatus = { ok: true, linked: true, institution: res.institution, last_sync: res.last_sync };
+      savePlaidStatus({
+        ...(plaidStatus || {}),
+        ok: true,
+        linked: true,
+        institution: res.institution,
+        last_sync: res.last_sync,
+        queued_count: typeof res.queued_count === 'number' ? res.queued_count : (plaidStatus?.queued_count || 0),
+      });
       plaidSyncSession = {
         institution: res.institution || 'Chase',
         accounts: Array.isArray(res.accounts) ? res.accounts : [],
         transactions: Array.isArray(res.transactions) ? res.transactions : [],
         includeTransfers: false,
         groupByCategory: true,
+        fromQueue: false,
       };
       activeModal = 'plaidSyncReview';
     } catch (err) {
@@ -1909,6 +1955,52 @@
       plaidBusy = false;
       renderModal();
     }
+  };
+
+  window.openPlaidQueueReview = async () => {
+    if (!window.ClearBudgetPlaid) { showToast('Plaid client still loading'); return; }
+    plaidBusy = true;
+    render();
+    try {
+      const res = await window.ClearBudgetPlaid.getQueue(plaidCfg);
+      savePlaidStatus({
+        ...(plaidStatus || {}),
+        ok: true,
+        linked: true,
+        institution: res.institution || plaidStatus?.institution || 'Chase',
+        queued_count: Array.isArray(res.transactions) ? res.transactions.length : 0,
+        last_cron_sync: res.last_cron_sync || plaidStatus?.last_cron_sync || null,
+        last_cron_error: res.last_cron_error || null,
+      });
+      plaidSyncSession = {
+        institution: res.institution || 'Chase',
+        accounts: Array.isArray(res.accounts) ? res.accounts : [],
+        transactions: Array.isArray(res.transactions) ? res.transactions : [],
+        includeTransfers: false,
+        groupByCategory: true,
+        fromQueue: true,
+      };
+      activeModal = 'plaidSyncReview';
+    } catch (err) {
+      alert(err.message || 'Could not load daily sync queue');
+    } finally {
+      plaidBusy = false;
+      render();
+      renderModal();
+    }
+  };
+
+  window.dismissPlaidQueue = async () => {
+    if (!window.ClearBudgetPlaid) return;
+    try {
+      const ack = await window.ClearBudgetPlaid.ackQueue(plaidCfg, { clearAll: true });
+      savePlaidStatus({ ...(plaidStatus || {}), queued_count: ack.queued_count || 0 });
+    } catch {}
+    plaidSyncSession = null;
+    activeModal = null;
+    showToast('Daily queue cleared');
+    renderModal();
+    render();
   };
 
   window.setPlaidPending = (val) => {
@@ -1940,6 +2032,8 @@
 
   window.confirmPlaidImport = () => {
     if (!plaidSyncSession) return;
+    const fromQueue = !!plaidSyncSession.fromQueue;
+    const ackIds = (plaidSyncSession.transactions || []).map(t => t.transaction_id).filter(Boolean);
     const syncedSet = new Set(plaidCfg.syncedIds || []);
     const fresh = (plaidSyncSession.transactions || []).filter(t => !syncedSet.has(t.transaction_id));
     const chosen = plaidSyncSession.includeTransfers ? fresh : fresh.filter(t => !t.is_transfer);
@@ -1999,7 +2093,27 @@
     saveState();
     showToast(`Imported ${chosen.length} transaction${chosen.length === 1 ? '' : 's'}`);
     render();
+
+    if (fromQueue && ackIds.length > 0 && window.ClearBudgetPlaid) {
+      window.ClearBudgetPlaid.ackQueue(plaidCfg, { ids: ackIds }).then(ack => {
+        savePlaidStatus({ ...(plaidStatus || {}), queued_count: ack.queued_count || 0 });
+        render();
+      }).catch(() => {});
+    }
   };
+
+  let lastSilentHealthAt = 0;
+  async function refreshPlaidHealthSilent() {
+    if (!window.ClearBudgetPlaid || !plaidCfg.workerUrl || !plaidCfg.passcode) return;
+    if (Date.now() - lastSilentHealthAt < 15000) return;
+    lastSilentHealthAt = Date.now();
+    try {
+      const status = await window.ClearBudgetPlaid.checkHealth(plaidCfg);
+      savePlaidStatus(status);
+      render();
+      if (activeModal === 'settings') renderModal();
+    } catch {}
+  }
 
   // Auto-resume Chase OAuth redirect back to ClearBudget
   if (window.ClearBudgetPlaid && window.ClearBudgetPlaid.hasOAuthRedirect()) {
@@ -2009,7 +2123,7 @@
         receivedRedirectUri: redirectUri,
         onSuccess: async () => {
           window.ClearBudgetPlaid.clearOAuthParams();
-          try { plaidStatus = await window.ClearBudgetPlaid.checkHealth(plaidCfg); } catch {}
+          try { savePlaidStatus(await window.ClearBudgetPlaid.checkHealth(plaidCfg)); } catch {}
           showToast('Chase connected!');
           activeModal = 'settings';
           render();
@@ -2023,6 +2137,11 @@
         alert(err.message || 'Could not finish Chase sign-in');
       });
     }, 250);
+  } else {
+    setTimeout(refreshPlaidHealthSilent, 300);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshPlaidHealthSilent();
+    });
   }
 
   window.exportData = () => {

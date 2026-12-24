@@ -128,6 +128,14 @@
     });
   }
 
+  async function getQueue(cfg) {
+    return callWorker(cfg, '/queue', 'GET');
+  }
+
+  async function ackQueue(cfg, { ids = null, clearAll = false } = {}) {
+    return callWorker(cfg, '/queue/ack', 'POST', clearAll ? { clear_all: true } : { ids: ids || [] });
+  }
+
   async function resetCursor(cfg) {
     return callWorker(cfg, '/reset-cursor', 'POST', {});
   }
@@ -147,6 +155,8 @@
     checkHealth,
     openPlaidLink,
     syncTransactions,
+    getQueue,
+    ackQueue,
     resetCursor,
     hasOAuthRedirect,
     clearOAuthParams,

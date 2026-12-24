@@ -14,10 +14,17 @@
  * Optional Plaintext Variables:
  *   ALLOWED_ORIGIN   -> defaults to "https://mgiorgio23.github.io"
  *   PLAID_ENV        -> "production" (default) or "sandbox"
+ *   INCLUDE_PENDING  -> "true" to let daily cron queue pending charges (default "false")
+ *
+ * Optional Cron Trigger (Settings -> Trigger Events -> Cron Triggers):
+ *   0 14 * * *       -> runs daily at 6:00 AM PST (14:00 UTC) and queues new
+ *                       transactions in PLAID_KV for 1-tap review in ClearBudget
  */
 
 const DEFAULT_ORIGIN = 'https://mgiorgio23.github.io';
 const KV_ITEM_KEY = 'active_item_v1';
+const KV_QUEUE_KEY = 'pending_queue_v1';
+const MAX_QUEUE_ITEMS = 1000;
 
 function plaidBaseUrl(env) {
   const mode = String(env.PLAID_ENV || 'production').toLowerCase();
@@ -167,6 +174,105 @@ function validateRedirectUri(raw, env) {
   return undefined;
 }
 
+async function readQueue(env) {
+  const q = await env.PLAID_KV.get(KV_QUEUE_KEY, 'json');
+  if (q && typeof q === 'object' && Array.isArray(q.transactions)) {
+    return {
+      transactions: q.transactions,
+      accounts: Array.isArray(q.accounts) ? q.accounts : [],
+      last_cron_sync: q.last_cron_sync || null,
+      last_cron_error: q.last_cron_error || null,
+    };
+  }
+  return { transactions: [], accounts: [], last_cron_sync: null, last_cron_error: null };
+}
+
+function mergeIntoQueue(existingQueue, incomingTx, removedIds, accounts) {
+  const removedSet = new Set(removedIds || []);
+  const byId = new Map();
+  for (const tx of existingQueue.transactions || []) {
+    if (tx?.transaction_id && !removedSet.has(tx.transaction_id)) {
+      byId.set(tx.transaction_id, tx);
+    }
+  }
+  for (const tx of incomingTx || []) {
+    if (tx?.transaction_id && !removedSet.has(tx.transaction_id)) {
+      byId.set(tx.transaction_id, tx);
+    }
+  }
+  let merged = [...byId.values()];
+  if (merged.length > MAX_QUEUE_ITEMS) {
+    merged = merged.slice(-MAX_QUEUE_ITEMS);
+  }
+  return {
+    transactions: merged,
+    accounts: Array.isArray(accounts) && accounts.length > 0 ? accounts : (existingQueue.accounts || []),
+    last_cron_sync: new Date().toISOString(),
+    last_cron_error: null,
+  };
+}
+
+async function runPlaidSync(env, stored, { fullResync = false, includePending = false } = {}) {
+  let cursor = fullResync ? null : (stored.cursor || null);
+  let added = [];
+  let modified = [];
+  let removedIds = [];
+  let accounts = [];
+  let hasMore = true;
+  let attempts = 0;
+
+  while (hasMore && attempts < 10) {
+    attempts++;
+    try {
+      const reqPayload = {
+        access_token: stored.access_token,
+        count: 250,
+      };
+      if (cursor) reqPayload.cursor = cursor;
+      const page = await plaidPost(env, '/transactions/sync', reqPayload);
+      if (Array.isArray(page.accounts) && page.accounts.length > 0) {
+        accounts = page.accounts.map(a => ({
+          account_id: a.account_id,
+          name: a.name,
+          mask: a.mask || null,
+          type: a.type,
+          subtype: a.subtype,
+        }));
+      }
+      added.push(...(page.added || []));
+      modified.push(...(page.modified || []));
+      removedIds.push(...(page.removed || []).map(r => r.transaction_id));
+      cursor = page.next_cursor;
+      hasMore = !!page.has_more;
+    } catch (err) {
+      if (err.plaidCode === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION' && attempts < 3) {
+        added = [];
+        modified = [];
+        removedIds = [];
+        cursor = fullResync ? null : (stored.cursor || null);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  stored.cursor = cursor;
+  stored.last_sync = new Date().toISOString();
+  await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify(stored));
+
+  const normalized = [...added, ...modified]
+    .filter(tx => includePending || !tx.pending)
+    .map(normalizeTransaction)
+    .filter(tx => tx.month);
+
+  return {
+    accounts,
+    transactions: normalized,
+    removed_ids: removedIds,
+    last_sync: stored.last_sync,
+  };
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
@@ -188,15 +294,19 @@ export default {
     }
 
     try {
-      // GET /health — check connection & status
+      // GET /health — check connection, status & queued daily-sync count
       if (path === '/health' && request.method === 'GET') {
         const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        const queue = await readQueue(env);
         return jsonResponse({
           ok: true,
           env: String(env.PLAID_ENV || 'production').toLowerCase(),
           linked: !!(stored && stored.access_token),
           institution: stored?.institution_name || null,
           last_sync: stored?.last_sync || null,
+          queued_count: queue.transactions.length,
+          last_cron_sync: queue.last_cron_sync,
+          last_cron_error: queue.last_cron_error,
         }, 200, request, env);
       }
 
@@ -265,68 +375,49 @@ export default {
         }
 
         const body = await request.json().catch(() => ({}));
-        const includePending = !!body.include_pending;
-        let cursor = body.full_resync ? null : (stored.cursor || null);
-
-        let added = [];
-        let modified = [];
-        let removedIds = [];
-        let accounts = [];
-        let hasMore = true;
-        let attempts = 0;
-
-        while (hasMore && attempts < 10) {
-          attempts++;
-          try {
-            const reqPayload = {
-              access_token: stored.access_token,
-              count: 250,
-            };
-            if (cursor) reqPayload.cursor = cursor;
-            const page = await plaidPost(env, '/transactions/sync', reqPayload);
-            if (Array.isArray(page.accounts) && page.accounts.length > 0) {
-              accounts = page.accounts.map(a => ({
-                account_id: a.account_id,
-                name: a.name,
-                mask: a.mask || null,
-                type: a.type,
-                subtype: a.subtype,
-              }));
-            }
-            added.push(...(page.added || []));
-            modified.push(...(page.modified || []));
-            removedIds.push(...(page.removed || []).map(r => r.transaction_id));
-            cursor = page.next_cursor;
-            hasMore = !!page.has_more;
-          } catch (err) {
-            if (err.plaidCode === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION' && attempts < 3) {
-              added = [];
-              modified = [];
-              removedIds = [];
-              cursor = body.full_resync ? null : (stored.cursor || null);
-              continue;
-            }
-            throw err;
-          }
-        }
-
-        stored.cursor = cursor;
-        stored.last_sync = new Date().toISOString();
-        await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify(stored));
-
-        const normalized = [...added, ...modified]
-          .filter(tx => includePending || !tx.pending)
-          .map(normalizeTransaction)
-          .filter(tx => tx.month);
+        const result = await runPlaidSync(env, stored, {
+          fullResync: !!body.full_resync,
+          includePending: !!body.include_pending,
+        });
+        const queue = await readQueue(env);
 
         return jsonResponse({
           ok: true,
           institution: stored.institution_name || 'Connected Bank',
-          accounts,
-          transactions: normalized,
-          removed_ids: removedIds,
-          last_sync: stored.last_sync,
+          accounts: result.accounts,
+          transactions: result.transactions,
+          removed_ids: result.removed_ids,
+          last_sync: result.last_sync,
+          queued_count: queue.transactions.length,
         }, 200, request, env);
+      }
+
+      // GET /queue — returns transactions parked by the daily Cron Trigger
+      if (path === '/queue' && request.method === 'GET') {
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        const queue = await readQueue(env);
+        return jsonResponse({
+          ok: true,
+          institution: stored?.institution_name || 'Connected Bank',
+          accounts: queue.accounts,
+          transactions: queue.transactions,
+          last_cron_sync: queue.last_cron_sync,
+          last_cron_error: queue.last_cron_error,
+        }, 200, request, env);
+      }
+
+      // POST /queue/ack — clears reviewed transactions from the daily queue
+      if (path === '/queue/ack' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const queue = await readQueue(env);
+        if (body.clear_all) {
+          queue.transactions = [];
+        } else if (Array.isArray(body.ids) && body.ids.length > 0) {
+          const ackSet = new Set(body.ids);
+          queue.transactions = queue.transactions.filter(t => !ackSet.has(t.transaction_id));
+        }
+        await env.PLAID_KV.put(KV_QUEUE_KEY, JSON.stringify(queue));
+        return jsonResponse({ ok: true, queued_count: queue.transactions.length }, 200, request, env);
       }
 
       // POST /reset-cursor — lets you re-pull transaction history without consuming a new Item slot
@@ -346,6 +437,31 @@ export default {
         error: err.message || 'Server error',
         plaid_code: err.plaidCode || null,
       }, err.status && err.status >= 400 && err.status < 600 ? err.status : 500, request, env);
+    }
+  },
+
+  // Daily Cloudflare Cron Trigger handler — queues new transactions in PLAID_KV
+  async scheduled(_event, env, ctx) {
+    const job = (async () => {
+      if (!env.PLAID_CLIENT_ID || !env.PLAID_SECRET || !env.PLAID_KV) return;
+      const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+      if (!stored?.access_token) return;
+      const queue = await readQueue(env);
+      try {
+        const includePending = String(env.INCLUDE_PENDING || '').toLowerCase() === 'true';
+        const result = await runPlaidSync(env, stored, { fullResync: false, includePending });
+        const updated = mergeIntoQueue(queue, result.transactions, result.removed_ids, result.accounts);
+        await env.PLAID_KV.put(KV_QUEUE_KEY, JSON.stringify(updated));
+      } catch (err) {
+        queue.last_cron_sync = new Date().toISOString();
+        queue.last_cron_error = err.plaidCode || err.message || 'Scheduled sync failed';
+        await env.PLAID_KV.put(KV_QUEUE_KEY, JSON.stringify(queue));
+      }
+    })();
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(job);
+    } else {
+      await job;
     }
   },
 };

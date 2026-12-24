@@ -48,15 +48,17 @@ Inside your `clearbudget-plaid` Worker → **Settings**:
 ### Important Plaid Trial tip
 - Trial allows **10 lifetime Production Items** (deleting an Item doesn't refund a slot). All accounts under your single Chase login count as **1 Item**. If Chase ever asks to re-verify 2FA, tap **Re-verify Chase (Update)** instead of linking a brand-new connection!
 
-## 6. Optional: Daily Automatic Sync (Cloudflare Cron Trigger)
-Because ClearBudget stores your budget on your phone, the daily cron job pulls new Chase transactions in the background and parks them in `PLAID_KV`—then ClearBudget shows a **1-tap review banner** the next time you open it (no re-linking needed, zero extra Trial slots used).
+## 6. Optional: Automatic Sync (Cloudflare Cron Trigger)
+Because ClearBudget stores your budget on your phone, the cron job pulls new Chase transactions in the background and parks them in `PLAID_KV`—then ClearBudget shows a **1-tap review banner** the next time you open it (no re-linking needed, zero extra Trial slots used).
 
 1. Open your `clearbudget-plaid` Worker → **Edit code** → replace with the latest **[`worker/plaid-sync.js`](./plaid-sync.js)** → **Deploy**.
 2. Go to **Settings → Trigger Events → Cron Triggers → + Add**.
-3. Enter a daily UTC schedule:
-   - `0 14 * * *` → **6:00 AM PST** *(winter Pacific)*
-   - `0 15 * * *` → **7:00 AM PST**
-   - `0 16 * * *` → **8:00 AM PST**
-   - `0 11 * * *` → **6:00 AM EST** *(winter Eastern)*
+3. Enter a UTC schedule:
+   - `*/30 * * * *` → **Every 30 minutes** *(safe on Cloudflare free tier: ~96 KV writes/day out of 1,000)*
+   - `0 */4 * * *` → **Every 4 hours** *(sweet spot)*
+   - `0 14 * * *` → **Daily at 6:00 AM PST** *(winter Pacific)*
+   - `0 11 * * *` → **Daily at 6:00 AM EST** *(winter Eastern)*
 4. Tap **Add Trigger**, then tap **Check for Update (Keeps Data)** in ClearBudget Settings!
+
+> **Transactions Refresh:** On the free **Plaid Trial** plan, this Worker automatically triggers `/transactions/refresh` (max once every 5 minutes) to ask Chase for fresh updates ahead of your next sync. If you ever upgrade to a **paid** Plaid plan in the future, add the plaintext variable `ENABLE_REFRESH = false` in Cloudflare since paid plans bill per refresh request.
 

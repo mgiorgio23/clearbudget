@@ -15,16 +15,19 @@
  *   ALLOWED_ORIGIN   -> defaults to "https://mgiorgio23.github.io"
  *   PLAID_ENV        -> "production" (default) or "sandbox"
  *   INCLUDE_PENDING  -> "true" to let daily cron queue pending charges (default "false")
+ *   ENABLE_REFRESH   -> "true" (default, free on Plaid Trial) calls /transactions/refresh
+ *                       to ask Chase for fresh updates; set "false" if ever moving to a paid plan
  *
  * Optional Cron Trigger (Settings -> Trigger Events -> Cron Triggers):
- *   0 14 * * *       -> runs daily at 6:00 AM PST (14:00 UTC) and queues new
- *                       transactions in PLAID_KV for 1-tap review in ClearBudget
+ *   0 14 * * *       -> runs daily at 6:00 AM PST (14:00 UTC)
+ *   */30 * * * *     -> runs every 30 min (safe on Cloudflare free tier & Plaid Trial)
  */
 
 const DEFAULT_ORIGIN = 'https://mgiorgio23.github.io';
 const KV_ITEM_KEY = 'active_item_v1';
 const KV_QUEUE_KEY = 'pending_queue_v1';
 const MAX_QUEUE_ITEMS = 1000;
+const REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
 
 function plaidBaseUrl(env) {
   const mode = String(env.PLAID_ENV || 'production').toLowerCase();
@@ -212,7 +215,34 @@ function mergeIntoQueue(existingQueue, incomingTx, removedIds, accounts) {
   };
 }
 
-async function runPlaidSync(env, stored, { fullResync = false, includePending = false } = {}) {
+function isRefreshEnabled(env) {
+  return String(env.ENABLE_REFRESH ?? 'true').toLowerCase() !== 'false';
+}
+
+async function triggerPlaidRefresh(env, stored) {
+  if (!isRefreshEnabled(env)) {
+    return { refreshed: false, skipped: 'disabled', refresh_error: null };
+  }
+  const lastMs = stored.last_refresh_at ? Date.parse(stored.last_refresh_at) : 0;
+  if (lastMs && Date.now() - lastMs < REFRESH_COOLDOWN_MS) {
+    return { refreshed: false, skipped: 'cooldown', refresh_error: null };
+  }
+  try {
+    await plaidPost(env, '/transactions/refresh', {
+      access_token: stored.access_token,
+    });
+    stored.last_refresh_at = new Date().toISOString();
+    return { refreshed: true, skipped: null, refresh_error: null };
+  } catch (err) {
+    return {
+      refreshed: false,
+      skipped: null,
+      refresh_error: err.plaidCode || err.message || 'Refresh failed',
+    };
+  }
+}
+
+async function runPlaidSync(env, stored, { fullResync = false, includePending = false, triggerRefresh = false } = {}) {
   let cursor = fullResync ? null : (stored.cursor || null);
   let added = [];
   let modified = [];
@@ -256,6 +286,11 @@ async function runPlaidSync(env, stored, { fullResync = false, includePending = 
     }
   }
 
+  let refreshInfo = { refreshed: false, skipped: null, refresh_error: null };
+  if (triggerRefresh) {
+    refreshInfo = await triggerPlaidRefresh(env, stored);
+  }
+
   stored.cursor = cursor;
   stored.last_sync = new Date().toISOString();
   await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify(stored));
@@ -270,6 +305,8 @@ async function runPlaidSync(env, stored, { fullResync = false, includePending = 
     transactions: normalized,
     removed_ids: removedIds,
     last_sync: stored.last_sync,
+    refreshed: refreshInfo.refreshed,
+    refresh_error: refreshInfo.refresh_error,
   };
 }
 
@@ -379,6 +416,7 @@ export default {
         const result = await runPlaidSync(env, stored, {
           fullResync: !!body.full_resync,
           includePending: !!body.include_pending,
+          triggerRefresh: body.refresh !== false,
         });
         const queue = await readQueue(env);
 
@@ -390,7 +428,22 @@ export default {
           removed_ids: result.removed_ids,
           last_sync: result.last_sync,
           queued_count: queue.transactions.length,
+          refreshed: result.refreshed,
+          refresh_error: result.refresh_error,
         }, 200, request, env);
+      }
+
+      // POST /refresh — asks Plaid to check Chase for fresh updates right now (free on Trial, 5m cooldown)
+      if (path === '/refresh' && request.method === 'POST') {
+        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
+        if (!stored?.access_token) {
+          return jsonResponse({ error: 'No bank account linked yet. Tap Connect Chase first.' }, 400, request, env);
+        }
+        const info = await triggerPlaidRefresh(env, stored);
+        if (info.refreshed) {
+          await env.PLAID_KV.put(KV_ITEM_KEY, JSON.stringify(stored));
+        }
+        return jsonResponse({ ok: true, ...info, last_refresh_at: stored.last_refresh_at || null }, 200, request, env);
       }
 
       // GET /queue — returns transactions parked by the daily Cron Trigger
@@ -441,7 +494,7 @@ export default {
     }
   },
 
-  // Daily Cloudflare Cron Trigger handler — queues new transactions in PLAID_KV
+  // Cloudflare Cron Trigger handler — syncs ready updates and asks Plaid to refresh Chase for next run
   async scheduled(_event, env, ctx) {
     const job = (async () => {
       if (!env.PLAID_CLIENT_ID || !env.PLAID_SECRET || !env.PLAID_KV) return;
@@ -450,7 +503,11 @@ export default {
       const queue = await readQueue(env);
       try {
         const includePending = String(env.INCLUDE_PENDING || '').toLowerCase() === 'true';
-        const result = await runPlaidSync(env, stored, { fullResync: false, includePending });
+        const result = await runPlaidSync(env, stored, {
+          fullResync: false,
+          includePending,
+          triggerRefresh: true,
+        });
         const updated = mergeIntoQueue(queue, result.transactions, result.removed_ids, result.accounts);
         await env.PLAID_KV.put(KV_QUEUE_KEY, JSON.stringify(updated));
       } catch (err) {

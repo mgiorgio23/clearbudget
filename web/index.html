@@ -286,6 +286,7 @@
   let importSession = null; // { fileName, sheets, sheetIndex, mapping, defaultType, groupDuplicates, mode, targetMonth }
   const PLAID_CFG_KEY = 'clearbudget_plaid_cfg_v1';
   const PLAID_STATUS_KEY = 'clearbudget_plaid_status_v1';
+  const DEFAULT_PLAID_MIN_DATE = '2026-12-15';
   let plaidCfg = loadPlaidCfg();
   let plaidStatus = loadPlaidStatus(); // { ok, env, linked, institution, last_sync, queued_count, last_cron_sync, last_cron_error }
   let plaidBusy = false;
@@ -309,8 +310,6 @@
       else localStorage.removeItem(PLAID_STATUS_KEY);
     } catch {}
   }
-
-  const DEFAULT_PLAID_MIN_DATE = '2026-12-15';
 
   function loadPlaidCfg() {
     try {

@@ -304,11 +304,11 @@ body.modal-open {
   padding-top: max(0.75rem, env(safe-area-inset-top));
 }
 .cb-main {
-  padding-top: calc(4.25rem + env(safe-area-inset-top));
+  padding-top: calc(5.85rem + env(safe-area-inset-top));
   padding-bottom: 1rem;
 }
 .cb-toast {
-  top: calc(4.25rem + env(safe-area-inset-top));
+  top: calc(5.5rem + env(safe-area-inset-top));
 }
 details.cb-details > summary {
   list-style: none;

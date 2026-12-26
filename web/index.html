@@ -70,7 +70,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = 'v21';
+  const APP_VERSION = 'v22';
   const STORAGE_KEY = 'clearbudget_state_v1';
 
   const CURRENCIES = [
@@ -296,6 +296,7 @@
   let addItemType = 'expense';
   let adjustSign = 1; // 1 for +, -1 for -
   let expandedSubItems = new Set();
+  let movingSubItemId = null;
   let savingsChartMode = 'savings'; // 'savings' | 'contrib'
   let breakdownScope = 'all'; // 'all' | 'month'
   let isScrollLocked = false;
@@ -1292,7 +1293,21 @@
         <span class="font-bold text-sm truncate">${esc(item.name)}</span>
         <span id="modal-item-total" class="text-sm font-bold tabular">${formatMoney(item.amount)}</span>`;
 
+      const curCatMeta = CAT_MAP[item.category] || CAT_MAP.other;
       body.innerHTML = `
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-xs font-semibold text-[var(--muted-foreground)] shrink-0">
+            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${curCatMeta.color};"></span>
+            <span>Category</span>
+          </div>
+          <select onchange="updateItemCategory('${item.id}', this.value); render();"
+            aria-label="Category for ${esc(item.name)}"
+            class="px-2.5 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-bold focus:outline-none"
+            style="color:${curCatMeta.color};">
+            ${CATEGORIES.map(c => `<option value="${c.id}" ${c.id === item.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+          </select>
+        </div>
+
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-semibold text-[var(--muted-foreground)]">Sub-items (optional)</span>
@@ -1303,24 +1318,43 @@
             <div class="divide-y divide-[var(--border)]">
               ${subs.map(sub => {
                 const subAmtText = Number(sub.amount) === 0 ? '' : String(Number(sub.amount));
+                const isMoving = movingSubItemId === sub.id;
+                const moveTargets = CATEGORIES.filter(c => c.id !== item.category);
                 return `
-                  <div class="flex items-center gap-2 py-2">
-                    ${sub.plaidId ? `<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--cb-accent);" title="Synced from Chase" aria-label="Synced from Chase"></span>` : ''}
-                    <input type="text" value="${esc(sub.description)}"
-                      oninput="updateSubItemDescription('${item.id}', '${sub.id}', this.value)"
-                      placeholder="Description"
-                      class="flex-1 min-w-0 text-sm bg-transparent focus:outline-none truncate" />
-                    <div class="flex items-center gap-1 rounded-lg bg-[var(--background)] border border-[var(--border)] px-2 shrink-0" style="width: 6rem;">
-                      <span class="text-xs text-[var(--muted-foreground)]">${esc(state.currencySymbol || '$')}</span>
-                      <input type="text" inputmode="decimal" value="${esc(subAmtText)}" placeholder="0"
-                        oninput="updateSubItemAmountLive('${item.id}', '${sub.id}', this.value)"
-                        onblur="commitSubItemAmount('${item.id}', '${sub.id}', this)"
-                        onkeydown="if(event.key==='Enter'){this.blur();}"
-                        class="w-full py-1 text-xs font-bold tabular text-right bg-transparent focus:outline-none" />
+                  <div class="py-2 space-y-2">
+                    <div class="flex items-center gap-1.5">
+                      ${sub.plaidId ? `<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--cb-accent);" title="Synced from Chase" aria-label="Synced from Chase"></span>` : ''}
+                      <input type="text" value="${esc(sub.description)}"
+                        oninput="updateSubItemDescription('${item.id}', '${sub.id}', this.value)"
+                        placeholder="Description"
+                        class="flex-1 min-w-0 text-sm bg-transparent focus:outline-none truncate" />
+                      <div class="flex items-center gap-1 rounded-lg bg-[var(--background)] border border-[var(--border)] px-2 shrink-0" style="width: 5.5rem;">
+                        <span class="text-xs text-[var(--muted-foreground)]">${esc(state.currencySymbol || '$')}</span>
+                        <input type="text" inputmode="decimal" value="${esc(subAmtText)}" placeholder="0"
+                          oninput="updateSubItemAmountLive('${item.id}', '${sub.id}', this.value)"
+                          onblur="commitSubItemAmount('${item.id}', '${sub.id}', this)"
+                          onkeydown="if(event.key==='Enter'){this.blur();}"
+                          class="w-full py-1 text-xs font-bold tabular text-right bg-transparent focus:outline-none" />
+                      </div>
+                      <button onclick="toggleMoveSubItem('${sub.id}')" class="p-1 rounded-lg shrink-0" style="color:${isMoving ? 'var(--cb-accent)' : 'var(--muted-foreground)'}; background:${isMoving ? 'var(--cb-accent-soft)' : 'transparent'};" aria-label="Move ${esc(sub.description)} to another category" title="Move to another category">
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
+                      </button>
+                      <button onclick="deleteSubItem('${item.id}', '${sub.id}')" class="p-1 text-[var(--muted-foreground)] hover:text-red-500 shrink-0" aria-label="Delete sub-item">
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                      </button>
                     </div>
-                    <button onclick="deleteSubItem('${item.id}', '${sub.id}')" class="p-1 text-[var(--muted-foreground)] hover:text-red-500 shrink-0" aria-label="Delete sub-item">
-                      <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
-                    </button>
+                    ${isMoving ? `
+                      <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-2 space-y-1.5">
+                        <div class="text-xs font-semibold text-[var(--muted-foreground)]">Move to category:</div>
+                        <div class="flex flex-wrap gap-1.5">
+                          ${moveTargets.map(c => `
+                            <button onclick="moveSubItemToCategory('${item.id}', '${sub.id}', '${c.id}')"
+                              class="px-2.5 py-1 rounded-full text-xs font-semibold border border-[var(--border)] bg-[var(--card)] flex items-center gap-1.5">
+                              <span class="w-2 h-2 rounded-full shrink-0" style="background:${c.color};"></span>
+                              ${esc(c.name)}
+                            </button>`).join('')}
+                        </div>
+                      </div>` : ''}
                   </div>`;
               }).join('')}
             </div>` : ''}
@@ -1396,12 +1430,8 @@
               style="color:${item.type === 'income' ? 'var(--cb-income)' : (item.type === 'contribution' ? 'var(--cb-accent)' : 'var(--cb-expense)')}; background:${item.type === 'income' ? 'var(--cb-income-soft)' : (item.type === 'contribution' ? 'var(--cb-accent-soft)' : 'var(--cb-expense-soft)')};">
               ${item.type === 'income' ? '+ Income' : (item.type === 'contribution' ? '401(k) / Contrib.' : '− Expense')}
             </button>
-            <select onchange="updateItemCategory('${item.id}', this.value); renderModal();"
-              class="px-2.5 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold focus:outline-none">
-              ${CATEGORIES.map(c => `<option value="${c.id}" ${c.id === item.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
-            </select>
+            <button onclick="deleteItemFromModal('${item.id}')" class="py-2 px-3 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Delete Item</button>
           </div>
-          <button onclick="deleteItemFromModal('${item.id}')" class="w-full py-2 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Delete Item</button>
         </div>
       `;
     } else if (activeModal === 'addItem') {
@@ -1519,8 +1549,17 @@
         defaultType: importSession.defaultType,
         groupDuplicates: importSession.groupDuplicates,
       }, uid);
+      for (const it of previewItems) {
+        const ov = importSession.categoryOverrides?.[it.name.toLowerCase()];
+        if (ov && CAT_MAP[ov]) {
+          it.category = ov;
+          if (ov === 'savings') { it.type = 'contribution'; it.amount = Math.abs(it.amount); }
+          else if (ov === 'income') { it.type = 'income'; }
+          else if (it.type === 'contribution' || it.type === 'income') { it.type = 'expense'; }
+        }
+      }
       const incSum = previewItems.filter(x => x.type === 'income').reduce((a, b) => a + b.amount, 0);
-      const expSum = previewItems.filter(x => x.type !== 'income').reduce((a, b) => a + b.amount, 0);
+      const expSum = previewItems.filter(x => x.type === 'expense').reduce((a, b) => a + b.amount, 0);
 
       const colOptions = (selectedIdx, allowNone = false) => {
         const opts = allowNone ? [`<option value="-1" ${selectedIdx === -1 ? 'selected' : ''}>None</option>`] : [];
@@ -1620,15 +1659,34 @@
           ${previewItems.length === 0
             ? `<div class="text-xs text-[var(--muted-foreground)] py-2 text-center">No matching rows found—adjust the column mapping above.</div>`
             : `<div class="divide-y divide-[var(--border)]">
-                ${previewItems.slice(0, 8).map(it => `
-                  <div class="flex items-center justify-between gap-2 py-1.5 text-xs">
-                    <div class="min-w-0 truncate">
-                      <span class="font-semibold">${esc(it.name)}</span>
-                      ${it.subItems.length > 0 ? `<span class="text-[var(--muted-foreground)]"> (${it.subItems.length} sub)</span>` : ''}
-                    </div>
-                    <span class="font-bold tabular shrink-0" style="color:${it.type === 'income' ? 'var(--cb-income)' : 'var(--cb-expense)'};">${it.type === 'income' ? '+' : '−'}${formatMoney(it.amount)}</span>
-                  </div>`).join('')}
-                ${previewItems.length > 8 ? `<div class="pt-1.5 text-xs text-[var(--muted-foreground)] text-center">+ ${previewItems.length - 8} more item${previewItems.length - 8 === 1 ? '' : 's'}</div>` : ''}
+                ${previewItems.slice(0, 25).map(it => {
+                  const key = it.name.toLowerCase();
+                  const ov = importSession.categoryOverrides?.[key];
+                  const catId = (ov && CAT_MAP[ov]) ? ov : (it.category || 'other');
+                  const effType = catId === 'savings' ? 'contribution' : (catId === 'income' ? 'income' : (it.type === 'contribution' || it.type === 'income' ? 'expense' : it.type));
+                  const catMeta = CAT_MAP[catId] || CAT_MAP.other;
+                  const amtColor = effType === 'income' ? 'var(--cb-income)' : (effType === 'contribution' ? 'var(--cb-accent)' : 'var(--cb-expense)');
+                  const amtPrefix = effType === 'income' ? '+' : (effType === 'contribution' ? '' : '−');
+                  return `
+                    <div class="py-2 space-y-1 text-xs">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="min-w-0 truncate">
+                          <span class="font-semibold">${esc(it.name)}</span>
+                          ${it.subItems.length > 0 ? `<span class="text-[var(--muted-foreground)]"> (${it.subItems.length} sub)</span>` : ''}
+                        </div>
+                        <span class="font-bold tabular shrink-0" style="color:${amtColor};">${amtPrefix}${formatMoney(effType === 'contribution' ? Math.abs(it.amount) : it.amount)}</span>
+                      </div>
+                      <div class="flex items-center gap-1.5">
+                        <select data-item-key="${esc(key)}" onchange="setImportItemCategory(this.dataset.itemKey, this.value)"
+                          aria-label="Category for ${esc(it.name)}"
+                          class="px-1.5 py-0.5 rounded-lg bg-[var(--background)] border border-[var(--border)] text-xs font-semibold focus:outline-none"
+                          style="color:${catMeta.color};">
+                          ${CATEGORIES.map(c => `<option value="${c.id}" ${c.id === catId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+                        </select>
+                      </div>
+                    </div>`;
+                }).join('')}
+                ${previewItems.length > 25 ? `<div class="pt-1.5 text-xs text-[var(--muted-foreground)] text-center">+ ${previewItems.length - 25} more item${previewItems.length - 25 === 1 ? '' : 's'} (can also re-categorize after import)</div>` : ''}
               </div>`}
         </div>
 
@@ -1750,23 +1808,36 @@
                   const isInBudget = entry.status === 'in_budget';
                   const isChecked = !isInBudget && selected.has(tx.transaction_id);
                   const badge = statusBadge(entry);
+                  const catMeta = CAT_MAP[tx.category] || CAT_MAP.other;
+                  const amtColor = tx.type === 'income' ? 'var(--cb-income)' : (tx.type === 'contribution' ? 'var(--cb-accent)' : 'var(--cb-expense)');
+                  const amtPrefix = tx.type === 'income' ? '+' : (tx.type === 'contribution' ? '' : '−');
                   return `
-                    <label class="flex items-start gap-2.5 px-3 py-2.5 text-xs ${isInBudget ? '' : 'cursor-pointer'}">
+                    <div class="flex items-start gap-2.5 px-3 py-2.5 text-xs">
                       ${isInBudget
                         ? `<span class="w-4 h-4 mt-0.5 rounded-full flex items-center justify-center text-white shrink-0" style="background: var(--cb-income); font-size: 10px;" aria-label="Already in budget">✓</span>`
-                        : `<input type="checkbox" class="mt-0.5 shrink-0" ${isChecked ? 'checked' : ''} onchange="togglePlaidTx('${esc(tx.transaction_id)}', this.checked)" />`}
-                      <div class="min-w-0 flex-1">
-                        <div class="flex items-center justify-between gap-2">
+                        : `<input id="ptx-${esc(tx.transaction_id)}" type="checkbox" class="mt-0.5 shrink-0 cursor-pointer" ${isChecked ? 'checked' : ''} onchange="togglePlaidTx('${esc(tx.transaction_id)}', this.checked)" />`}
+                      <div class="min-w-0 flex-1 space-y-1">
+                        <label ${isInBudget ? '' : `for="ptx-${esc(tx.transaction_id)}"`} class="flex items-center justify-between gap-2 ${isInBudget ? '' : 'cursor-pointer'}">
                           <span class="font-semibold truncate">${esc(tx.name)}${tx.pending ? ' <span class="text-[var(--muted-foreground)]">(pending)</span>' : ''}</span>
-                          <span class="font-bold tabular shrink-0" style="color:${tx.type === 'income' ? 'var(--cb-income)' : 'var(--cb-expense)'};">${tx.type === 'income' ? '+' : '−'}${formatMoney(tx.amount)}</span>
-                        </div>
-                        <div class="flex items-center justify-between gap-2 mt-0.5">
-                          <span class="text-[var(--muted-foreground)] truncate">${esc(tx.date)} · ${esc((CAT_MAP[tx.category] || CAT_MAP.other).name)}</span>
+                          <span class="font-bold tabular shrink-0" style="color:${amtColor};">${amtPrefix}${formatMoney(tx.amount)}</span>
+                        </label>
+                        <div class="flex items-center justify-between gap-2">
+                          <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="text-[var(--muted-foreground)] shrink-0">${esc(tx.date)}</span>
+                            ${isInBudget
+                              ? `<span class="text-[var(--muted-foreground)] truncate">· ${esc(catMeta.name)}</span>`
+                              : `<select onchange="setPlaidTxCategory('${esc(tx.transaction_id)}', this.value)"
+                                  aria-label="Category for ${esc(tx.name)}"
+                                  class="px-1.5 py-0.5 rounded-lg bg-[var(--background)] border border-[var(--border)] text-xs font-semibold focus:outline-none max-w-full"
+                                  style="color:${catMeta.color};">
+                                  ${CATEGORIES.map(c => `<option value="${c.id}" ${c.id === (tx.category || 'other') ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+                                </select>`}
+                          </div>
                           ${badge ? `<span class="shrink-0">${badge}</span>` : ''}
                         </div>
-                        ${entry.matchLabel ? `<div class="mt-0.5 truncate" style="color: #b45309;">Matches ${esc(entry.matchLabel)}</div>` : ''}
+                        ${entry.matchLabel ? `<div class="truncate" style="color: #b45309;">Matches ${esc(entry.matchLabel)}</div>` : ''}
                       </div>
-                    </label>`;
+                    </div>`;
                 }).join('')}
                 ${filtered.length > showLimit ? `
                   <button onclick="showMorePlaidReview()" class="w-full py-2.5 text-xs font-semibold" style="color: var(--cb-accent);">
@@ -2002,7 +2073,7 @@
     render();
   };
   window.setFilter = (f) => { filterType = f; renderContent(); };
-  window.closeModal = () => { activeModal = null; adjustingItemId = null; renderModal(); };
+  window.closeModal = () => { activeModal = null; adjustingItemId = null; movingSubItemId = null; renderModal(); };
   window.openSettings = () => { activeModal = 'settings'; renderModal(); };
   window.setCurrency = (sym) => { state.currencySymbol = sym; saveState(); render(); };
 
@@ -2068,15 +2139,19 @@
 
   window.updateItemCategory = (id, val) => {
     const item = getMonthItems(selectedMonth).find(x => x.id === id);
-    if (!item) return;
+    if (!item || !CAT_MAP[val]) return;
     item.category = val;
-    if (val === 'savings' && item.type !== 'contribution') {
+    if (val === 'savings') {
       item.type = 'contribution';
       item.amount = Math.abs(Number(item.amount) || 0);
-    } else if (val !== 'savings' && item.type === 'contribution') {
+    } else if (val === 'income') {
+      item.type = 'income';
+    } else if (item.type === 'contribution' || item.type === 'income') {
       item.type = 'expense';
     }
+    movingSubItemId = null;
     saveState();
+    showToast(`Moved to ${CAT_MAP[val].name}`);
     renderContent();
   };
 
@@ -2198,14 +2273,67 @@
     }
     item.subItems = item.subItems.filter(s => s.id !== subId);
     if (item.subItems.length === 0) expandedSubItems.delete(item.id);
+    if (movingSubItemId === subId) movingSubItemId = null;
     saveState();
     showToast('Sub-item removed');
+    render();
+  };
+
+  window.toggleMoveSubItem = (subId) => {
+    movingSubItemId = movingSubItemId === subId ? null : subId;
+    renderModal();
+  };
+
+  window.moveSubItemToCategory = (itemId, subId, targetCatId) => {
+    if (!CAT_MAP[targetCatId]) return;
+    const list = ensureMonth(selectedMonth);
+    const source = list.find(x => x.id === itemId);
+    if (!source || !Array.isArray(source.subItems)) return;
+    const subIdx = source.subItems.findIndex(s => s.id === subId);
+    if (subIdx === -1) return;
+    if (source.category === targetCatId) { movingSubItemId = null; renderModal(); return; }
+
+    const [sub] = source.subItems.splice(subIdx, 1);
+    const amt = Number(sub.amount) || 0;
+    if (amt !== 0) {
+      source.amount = round2((Number(source.amount) || 0) - amt);
+      if (source.type === 'contribution' || source.category === 'savings') {
+        source.amount = Math.abs(source.amount);
+      }
+    }
+    if (source.subItems.length === 0) expandedSubItems.delete(source.id);
+
+    const catMeta = CAT_MAP[targetCatId];
+    const targetType = targetCatId === 'savings' ? 'contribution' : (targetCatId === 'income' ? 'income' : 'expense');
+    let dest = list.find(x => x.id !== source.id && x.type === targetType && x.category === targetCatId);
+    if (!dest) {
+      dest = {
+        id: uid(),
+        name: targetType === 'income' ? 'Income' : catMeta.name,
+        type: targetType,
+        category: targetCatId,
+        amount: 0,
+        history: [],
+        subItems: [],
+      };
+      list.push(dest);
+    }
+    if (!Array.isArray(dest.subItems)) dest.subItems = [];
+    const movedAmt = targetType === 'contribution' ? Math.abs(amt) : amt;
+    dest.subItems.push({ ...sub, amount: movedAmt });
+    dest.amount = round2((Number(dest.amount) || 0) + movedAmt);
+    expandedSubItems.add(dest.id);
+
+    movingSubItemId = null;
+    saveState();
+    showToast(`Moved to ${catMeta.name}`);
     render();
   };
 
   window.openAdjustModal = (id, sign) => {
     adjustingItemId = id;
     adjustSign = sign;
+    movingSubItemId = null;
     activeModal = 'adjust';
     renderModal();
   };
@@ -2390,6 +2518,7 @@
     if (!importSession || !importSession.sheets[idx]) return;
     importSession.sheetIndex = idx;
     importSession.mapping = window.ClearBudgetImport.detectColumns(importSession.sheets[idx].rows);
+    importSession.categoryOverrides = {};
     renderModal();
   };
 
@@ -2411,6 +2540,13 @@
     renderModal();
   };
 
+  window.setImportItemCategory = (itemKey, catId) => {
+    if (!importSession || !CAT_MAP[catId]) return;
+    if (!importSession.categoryOverrides) importSession.categoryOverrides = {};
+    importSession.categoryOverrides[String(itemKey || '').toLowerCase()] = catId;
+    renderModal();
+  };
+
   window.confirmSpreadsheetImport = () => {
     if (!importSession) return;
     const sheet = importSession.sheets[importSession.sheetIndex] || importSession.sheets[0];
@@ -2419,6 +2555,16 @@
       groupDuplicates: importSession.groupDuplicates,
     }, uid);
     if (items.length === 0) { showToast('No items to import'); return; }
+
+    for (const it of items) {
+      const ov = importSession.categoryOverrides?.[it.name.toLowerCase()];
+      if (ov && CAT_MAP[ov]) {
+        it.category = ov;
+        if (ov === 'savings') { it.type = 'contribution'; it.amount = Math.abs(it.amount); }
+        else if (ov === 'income') { it.type = 'income'; }
+        else if (it.type === 'contribution' || it.type === 'income') { it.type = 'expense'; }
+      }
+    }
 
     const target = importSession.targetMonth;
     if (importSession.mode === 'replace') {
@@ -2681,6 +2827,22 @@
     if (!(plaidSyncSession.selectedIds instanceof Set)) plaidSyncSession.selectedIds = new Set();
     if (checked) plaidSyncSession.selectedIds.add(txId);
     else plaidSyncSession.selectedIds.delete(txId);
+    renderModal();
+  };
+
+  window.setPlaidTxCategory = (txId, catId) => {
+    if (!plaidSyncSession || !CAT_MAP[catId]) return;
+    const entry = (plaidSyncSession.classified || []).find(e => e.tx && e.tx.transaction_id === txId);
+    if (!entry) return;
+    entry.tx.category = catId;
+    if (catId === 'savings') {
+      entry.tx.type = 'contribution';
+      entry.tx.amount = Math.abs(Number(entry.tx.amount) || 0);
+    } else if (catId === 'income') {
+      entry.tx.type = 'income';
+    } else if (entry.tx.type === 'contribution' || entry.tx.type === 'income') {
+      entry.tx.type = 'expense';
+    }
     renderModal();
   };
 

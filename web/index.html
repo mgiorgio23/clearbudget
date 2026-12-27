@@ -70,8 +70,11 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = 'v22';
+  const APP_VERSION = 'v23';
   const STORAGE_KEY = 'clearbudget_state_v1';
+  const AUTO_BACKUP_KEY = 'clearbudget_auto_backup_v1';
+  const BACKUP_META_KEY = 'clearbudget_backup_meta_v1';
+  const BACKUP_FILENAME = 'clearbudget-backup.json';
 
   const CURRENCIES = [
     { code: 'USD', symbol: '$', label: 'US Dollar ($)' },
@@ -260,6 +263,111 @@
     return parsed;
   }
 
+  function hasMeaningfulData(st) {
+    if (!st || typeof st !== 'object') return false;
+    const months = Object.values(st.months || {}).filter(Array.isArray);
+    if (months.length > 1) return true;
+    for (const list of months) {
+      for (const it of list) {
+        if (!it || typeof it !== 'object') continue;
+        if (Math.abs(Number(it.amount) || 0) > 0) return true;
+        if (Array.isArray(it.history) && it.history.length > 0) return true;
+        if (Array.isArray(it.subItems) && it.subItems.length > 0) return true;
+      }
+    }
+    if (Array.isArray(st.recurringManual) && st.recurringManual.length > 0) return true;
+    if (Array.isArray(st.goals) && st.goals.length > 0) return true;
+    return false;
+  }
+
+  function loadBackupMeta() {
+    try {
+      const raw = localStorage.getItem(BACKUP_META_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            schedule: ['off', 'daily', 'weekly'].includes(parsed.schedule) ? parsed.schedule : 'weekly',
+            lastBackupAt: typeof parsed.lastBackupAt === 'string' ? parsed.lastBackupAt : null,
+            lastDirtyAt: typeof parsed.lastDirtyAt === 'string' ? parsed.lastDirtyAt : null,
+            snoozedUntil: typeof parsed.snoozedUntil === 'string' ? parsed.snoozedUntil : null,
+          };
+        }
+      }
+    } catch {}
+    return { schedule: 'weekly', lastBackupAt: null, lastDirtyAt: null, snoozedUntil: null };
+  }
+
+  let backupMeta = loadBackupMeta();
+  function saveBackupMeta() {
+    try {
+      localStorage.setItem(BACKUP_META_KEY, JSON.stringify(backupMeta));
+    } catch {}
+  }
+
+  function loadAutoBackup() {
+    try {
+      const raw = localStorage.getItem(AUTO_BACKUP_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.state && typeof parsed.state.months === 'object' && parsed.state.months !== null) {
+        return { savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : null, state: parsed.state };
+      }
+    } catch {}
+    return null;
+  }
+
+  let autoBackupTimer = null;
+  let recoveredFromAutoBackup = false;
+  let storagePersisted = null; // null | true | false
+
+  function writeAutoBackupNow() {
+    if (!storageAvailable || !hasMeaningfulData(state)) return;
+    try {
+      const payload = { savedAt: new Date().toISOString(), state };
+      localStorage.setItem(AUTO_BACKUP_KEY, JSON.stringify(payload));
+    } catch {}
+  }
+
+  function scheduleAutoBackup() {
+    if (autoBackupTimer) clearTimeout(autoBackupTimer);
+    autoBackupTimer = setTimeout(() => {
+      autoBackupTimer = null;
+      writeAutoBackupNow();
+    }, 600);
+  }
+
+  function formatRelativeBackupTime(iso) {
+    if (!iso) return 'Never';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return 'Never';
+    const diffMs = Date.now() - d.getTime();
+    if (diffMs < 60 * 1000) return 'Just now';
+    if (diffMs < 60 * 60 * 1000) {
+      const mins = Math.round(diffMs / 60000);
+      return `${mins} min${mins === 1 ? '' : 's'} ago`;
+    }
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (sameDay) return `Today, ${timeStr}`;
+    const yday = new Date(now);
+    yday.setDate(now.getDate() - 1);
+    if (d.toDateString() === yday.toDateString()) return `Yesterday, ${timeStr}`;
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
+
+  function isExternalBackupDue() {
+    if (backupMeta.schedule === 'off') return false;
+    if (!hasMeaningfulData(state)) return false;
+    if (backupMeta.snoozedUntil && Date.now() < new Date(backupMeta.snoozedUntil).getTime()) return false;
+    const intervalMs = backupMeta.schedule === 'daily' ? 24 * 60 * 60 * 1000 : 7 * 24 * 60 * 60 * 1000;
+    if (!backupMeta.lastBackupAt) return Boolean(backupMeta.lastDirtyAt);
+    const lastMs = new Date(backupMeta.lastBackupAt).getTime();
+    if (Number.isNaN(lastMs)) return true;
+    return (Date.now() - lastMs) >= intervalMs;
+  }
+
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -272,16 +380,48 @@
     } catch {
       storageAvailable = false;
     }
+    const backup = loadAutoBackup();
+    if (backup && hasMeaningfulData(backup.state)) {
+      recoveredFromAutoBackup = true;
+      const migrated = migrateState(backup.state);
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated)); } catch {}
+      return migrated;
+    }
     return createDefaultState();
   }
 
   let state = loadState();
+  if (hasMeaningfulData(state) && !loadAutoBackup()) {
+    writeAutoBackupNow();
+  }
+  if (hasMeaningfulData(state) && !backupMeta.lastDirtyAt) {
+    backupMeta.lastDirtyAt = new Date().toISOString();
+    saveBackupMeta();
+  }
+
   function saveState() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (hasMeaningfulData(state)) {
+        backupMeta.lastDirtyAt = new Date().toISOString();
+        saveBackupMeta();
+        scheduleAutoBackup();
+      }
     } catch {
       storageAvailable = false;
     }
+  }
+
+  if (navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persisted?.().then((already) => {
+      if (already) {
+        storagePersisted = true;
+        return;
+      }
+      return navigator.storage.persist().then((granted) => {
+        storagePersisted = Boolean(granted);
+      });
+    }).catch(() => {});
   }
 
   let currentTab = 'budget';
@@ -457,18 +597,30 @@
     else el.innerHTML = renderBudgetView();
   }
 
+  let showSummaryBalance = false;
+  function maskSummaryMoney(val, showSign = false) {
+    if (showSummaryBalance) return formatMoney(val, showSign);
+    const sym = state.currencySymbol || '$';
+    return `${sym}****`;
+  }
+  window.toggleSummaryBalance = () => {
+    showSummaryBalance = !showSummaryBalance;
+    updateSummaryDOM();
+  };
+
   function renderSummaryCardHTML(key) {
     const t = monthTotals(key);
     const ratio = t.income > 0 ? Math.min(100, Math.round((t.expense / t.income) * 100)) : (t.expense > 0 ? 100 : 0);
     const savColor = t.savings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)';
     const barColor = t.expense > t.income ? 'var(--cb-expense)' : 'var(--cb-accent)';
+    const toggleLabel = showSummaryBalance ? 'Hide balance' : 'Show balance';
 
     return `
       <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
         <div class="flex items-end justify-between gap-3">
           <div class="min-w-0">
             <div class="text-xs font-medium text-[var(--muted-foreground)]">Savings (Income − Expenses)</div>
-            <div id="sum-net" class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color:${savColor};">${formatMoney(t.savings, t.savings > 0)}</div>
+            <div id="sum-net" onclick="toggleSummaryBalance()" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleSummaryBalance();}" aria-label="${toggleLabel}" title="Tap to show/hide" class="text-3xl font-bold tabular tracking-tight mt-0.5 cursor-pointer select-none inline-block" style="color:${savColor};">${maskSummaryMoney(t.savings, t.savings > 0)}</div>
           </div>
           <div class="text-right shrink-0">
             <div id="sum-ratio" class="text-xs font-semibold tabular text-[var(--muted-foreground)]">${t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'Spending only' : 'Ready')}</div>
@@ -480,18 +632,18 @@
         </div>
 
         <div class="grid grid-cols-2 gap-2.5 pt-0.5">
-          <div class="rounded-xl p-2.5" style="background: var(--cb-income-soft);">
+          <div class="rounded-xl p-2.5 cursor-pointer select-none" onclick="toggleSummaryBalance()" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleSummaryBalance();}" aria-label="${toggleLabel}" style="background: var(--cb-income-soft);">
             <div class="text-xs font-medium text-[var(--muted-foreground)]">Income</div>
-            <div id="sum-income" class="text-base font-bold tabular mt-0.5" style="color: var(--cb-income);">${formatMoney(t.income)}</div>
+            <div id="sum-income" class="text-base font-bold tabular mt-0.5" style="color: var(--cb-income);">${maskSummaryMoney(t.income)}</div>
           </div>
-          <div class="rounded-xl p-2.5" style="background: var(--cb-expense-soft);">
+          <div class="rounded-xl p-2.5 cursor-pointer select-none" onclick="toggleSummaryBalance()" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleSummaryBalance();}" aria-label="${toggleLabel}" style="background: var(--cb-expense-soft);">
             <div class="text-xs font-medium text-[var(--muted-foreground)]">Expenses</div>
-            <div id="sum-expense" class="text-base font-bold tabular mt-0.5" style="color: var(--cb-expense);">${formatMoney(t.expense)}</div>
+            <div id="sum-expense" class="text-base font-bold tabular mt-0.5" style="color: var(--cb-expense);">${maskSummaryMoney(t.expense)}</div>
           </div>
         </div>
         <div class="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs tabular">
-          <span id="sum-spent-note" class="text-[var(--muted-foreground)]">${t.income > 0 ? `${ratio}% of income spent` : `${formatMoney(t.expense)} spent`}</span>
-          <span class="text-[var(--muted-foreground)]">401(k): <strong id="sum-contrib" style="color: var(--cb-accent);">${formatMoney(t.contributions)}</strong></span>
+          <span id="sum-spent-note" class="text-[var(--muted-foreground)]">${t.income > 0 ? `${ratio}% of income spent` : `${maskSummaryMoney(t.expense)} spent`}</span>
+          <span class="text-[var(--muted-foreground)] cursor-pointer select-none" onclick="toggleSummaryBalance()">401(k): <strong id="sum-contrib" style="color: var(--cb-accent);">${maskSummaryMoney(t.contributions)}</strong></span>
         </div>
       </section>`;
   }
@@ -501,21 +653,26 @@
     const ratio = t.income > 0 ? Math.min(100, Math.round((t.expense / t.income) * 100)) : (t.expense > 0 ? 100 : 0);
     const savColor = t.savings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)';
     const barColor = t.expense > t.income ? 'var(--cb-expense)' : 'var(--cb-accent)';
+    const toggleLabel = showSummaryBalance ? 'Hide balance' : 'Show balance';
 
     const netEl = document.getElementById('sum-net');
-    if (netEl) { netEl.textContent = formatMoney(t.savings, t.savings > 0); netEl.style.color = savColor; }
+    if (netEl) {
+      netEl.textContent = maskSummaryMoney(t.savings, t.savings > 0);
+      netEl.style.color = savColor;
+      netEl.setAttribute('aria-label', toggleLabel);
+    }
     const incEl = document.getElementById('sum-income');
-    if (incEl) incEl.textContent = formatMoney(t.income);
+    if (incEl) incEl.textContent = maskSummaryMoney(t.income);
     const expEl = document.getElementById('sum-expense');
-    if (expEl) expEl.textContent = formatMoney(t.expense);
+    if (expEl) expEl.textContent = maskSummaryMoney(t.expense);
     const ratioEl = document.getElementById('sum-ratio');
     if (ratioEl) ratioEl.textContent = t.income > 0 ? `${t.savingsRate.toFixed(1)}% saved` : (t.expense > 0 ? 'Spending only' : 'Ready');
     const spentNoteEl = document.getElementById('sum-spent-note');
-    if (spentNoteEl) spentNoteEl.textContent = t.income > 0 ? `${ratio}% of income spent` : `${formatMoney(t.expense)} spent`;
+    if (spentNoteEl) spentNoteEl.textContent = t.income > 0 ? `${ratio}% of income spent` : `${maskSummaryMoney(t.expense)} spent`;
     const barEl = document.getElementById('sum-bar');
     if (barEl) { barEl.style.width = `${ratio}%`; barEl.style.background = barColor; }
     const contribEl = document.getElementById('sum-contrib');
-    if (contribEl) contribEl.textContent = formatMoney(t.contributions);
+    if (contribEl) contribEl.textContent = maskSummaryMoney(t.contributions);
     const limEl = document.getElementById('cat-limits-wrap');
     if (limEl) limEl.innerHTML = renderCategoryLimitsCardHTML(selectedMonth);
   }
@@ -530,8 +687,24 @@
     const items = budgetItems.filter(it => filterType === 'all' || it.type === filterType);
 
     const storageNotice = !storageAvailable
-      ? `<div class="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--muted-foreground)]">Viewer storage is restricted—use <strong>Settings → Export JSON</strong> to save backups, or host on GitHub Pages for persistent iPhone saving.</div>`
-      : '';
+      ? `<div class="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--muted-foreground)]">Viewer storage is restricted—use <strong>Settings → Export Backup</strong> to save backups, or host on GitHub Pages for persistent iPhone saving.</div>`
+      : recoveredFromAutoBackup
+        ? `<div class="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
+            <span class="text-[var(--muted-foreground)]">Recovered your latest local auto-backup.</span>
+            <button onclick="dismissRecoveryNotice()" class="font-semibold shrink-0" style="color: var(--cb-accent);">OK</button>
+          </div>`
+        : isExternalBackupDue()
+          ? `<div class="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
+              <div class="min-w-0">
+                <div class="font-semibold">Time to back up</div>
+                <div class="text-[var(--muted-foreground)] truncate">Last saved: ${esc(formatRelativeBackupTime(backupMeta.lastBackupAt))}</div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button onclick="snoozeBackupReminder()" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] font-semibold">Later</button>
+                <button onclick="exportData()" class="px-2.5 py-1.5 rounded-lg text-white font-semibold" style="background: var(--cb-accent);">Back Up</button>
+              </div>
+            </div>`
+          : '';
 
     const monthBar = `
       <section class="flex items-center justify-between gap-2">
@@ -2039,7 +2212,33 @@
               <input type="file" accept="application/json" onchange="importData(event)" class="hidden" />
             </label>
           </div>
-          <p class="text-xs text-[var(--muted-foreground)] leading-snug">Apple Numbers? Tap <strong>⋯ → Export → Excel (.xlsx)</strong> or <strong>CSV</strong> first.</p>
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-2.5 space-y-2 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[var(--muted-foreground)]">Backup reminder</span>
+              <select onchange="setBackupSchedule(this.value)" class="px-2 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs font-semibold">
+                <option value="weekly" ${backupMeta.schedule === 'weekly' ? 'selected' : ''}>Weekly</option>
+                <option value="daily" ${backupMeta.schedule === 'daily' ? 'selected' : ''}>Daily</option>
+                <option value="off" ${backupMeta.schedule === 'off' ? 'selected' : ''}>Off</option>
+              </select>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[var(--muted-foreground)]">Last saved file</span>
+              <span class="font-semibold">${esc(formatRelativeBackupTime(backupMeta.lastBackupAt))}</span>
+            </div>
+            ${(() => {
+              const snap = loadAutoBackup();
+              return snap
+                ? `<div class="flex items-center justify-between gap-2">
+                    <span class="text-[var(--muted-foreground)]">Local snapshot</span>
+                    <div class="flex items-center gap-2">
+                      <span class="font-semibold">${esc(formatRelativeBackupTime(snap.savedAt))}</span>
+                      <button onclick="restoreAutoBackup()" class="font-semibold underline" style="color: var(--cb-accent);">Restore</button>
+                    </div>
+                  </div>`
+                : '';
+            })()}
+          </div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-snug">Saves as <strong>${esc(BACKUP_FILENAME)}</strong> so you can replace your latest backup in iCloud Drive or AirDrop to Mac.</p>
         </div>
 
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
@@ -2047,7 +2246,7 @@
           <div class="space-y-1 text-xs pb-1">
             <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Version</span><span class="font-bold tabular">${esc(APP_VERSION)}</span></div>
             <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Tracked Months</span><span class="font-semibold tabular">${Object.keys(state.months).length}</span></div>
-            <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Storage</span><span class="font-semibold">${storageAvailable ? 'Local device' : 'Session memory'}</span></div>
+            <div class="flex justify-between"><span class="text-[var(--muted-foreground)]">Storage</span><span class="font-semibold">${storageAvailable ? (storagePersisted ? 'Local (protected)' : 'Local device') : 'Session memory'}</span></div>
           </div>
           <button onclick="forceRefreshApp()" class="w-full py-2 rounded-xl text-xs font-semibold bg-[var(--background)] border border-[var(--border)]">Check for Update (Keeps Data)</button>
           <div class="grid grid-cols-2 gap-2">
@@ -3231,15 +3430,77 @@
     }
   };
 
-  window.exportData = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+  function markExternalBackupSaved() {
+    backupMeta.lastBackupAt = new Date().toISOString();
+    backupMeta.snoozedUntil = null;
+    saveBackupMeta();
+    writeAutoBackupNow();
+    render();
+  }
+
+  window.exportData = async () => {
+    const json = JSON.stringify(state, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+
+    if (typeof File === 'function' && navigator.share && navigator.canShare) {
+      try {
+        const file = new File([blob], BACKUP_FILENAME, { type: 'application/json' });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: 'ClearBudget Backup' });
+          markExternalBackupSaved();
+          showToast('Backup saved');
+          return;
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        // Fall through to standard download if share sheet fails for another reason
+      }
+    }
+
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `clearbudget-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = BACKUP_FILENAME;
     a.click();
     URL.revokeObjectURL(url);
-    showToast('Backup exported');
+    markExternalBackupSaved();
+    showToast(`Saved ${BACKUP_FILENAME}`);
+  };
+
+  window.setBackupSchedule = (schedule) => {
+    if (!['off', 'daily', 'weekly'].includes(schedule)) return;
+    backupMeta.schedule = schedule;
+    backupMeta.snoozedUntil = null;
+    saveBackupMeta();
+    render();
+    showToast(schedule === 'off' ? 'Backup reminders off' : `Backup reminder: ${schedule}`);
+  };
+
+  window.snoozeBackupReminder = () => {
+    backupMeta.snoozedUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    saveBackupMeta();
+    render();
+  };
+
+  window.dismissRecoveryNotice = () => {
+    recoveredFromAutoBackup = false;
+    render();
+  };
+
+  window.restoreAutoBackup = () => {
+    const snap = loadAutoBackup();
+    if (!snap) {
+      showToast('No local snapshot found');
+      return;
+    }
+    const label = formatRelativeBackupTime(snap.savedAt);
+    if (!confirm(`Restore your local snapshot from ${label}?`)) return;
+    state = migrateState(snap.state);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    recoveredFromAutoBackup = false;
+    activeModal = null;
+    showToast('Snapshot restored');
+    render();
   };
 
   window.importData = (event) => {
@@ -3250,8 +3511,9 @@
       try {
         const parsed = JSON.parse(String(reader.result));
         if (!parsed || typeof parsed.months !== 'object') throw new Error('Invalid');
-        state = parsed;
+        state = migrateState(parsed);
         saveState();
+        markExternalBackupSaved();
         activeModal = null;
         showToast('Backup imported');
         render();
@@ -3263,7 +3525,8 @@
   };
 
   window.resetAllData = () => {
-    if (!confirm('Reset ClearBudget to blank starter categories?')) return;
+    if (!confirm('Reset ClearBudget to blank starter categories? (Your last local snapshot stays available in Settings.)')) return;
+    writeAutoBackupNow();
     state = createDefaultState();
     selectedMonth = currentMonthKey();
     saveState();
@@ -3285,6 +3548,10 @@
 
 <script>
   window.forceRefreshApp = async () => {
+    if (navigator.onLine === false) {
+      alert('You are offline. Reconnect to check for updates—your offline copy is safe.');
+      return;
+    }
     try {
       if ('caches' in window) {
         const keys = await caches.keys();

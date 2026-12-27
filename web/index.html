@@ -70,7 +70,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = 'v23';
+  const APP_VERSION = 'v24';
   const STORAGE_KEY = 'clearbudget_state_v1';
   const AUTO_BACKUP_KEY = 'clearbudget_auto_backup_v1';
   const BACKUP_META_KEY = 'clearbudget_backup_meta_v1';
@@ -1997,14 +1997,32 @@
                         <div class="flex items-center justify-between gap-2">
                           <div class="flex items-center gap-1.5 min-w-0">
                             <span class="text-[var(--muted-foreground)] shrink-0">${esc(tx.date)}</span>
-                            ${isInBudget
-                              ? `<span class="text-[var(--muted-foreground)] truncate">· ${esc(catMeta.name)}</span>`
-                              : `<select onchange="setPlaidTxCategory('${esc(tx.transaction_id)}', this.value)"
+                            ${(() => {
+                              if (isInBudget) return `<span class="text-[var(--muted-foreground)] truncate">· ${esc(catMeta.name)}</span>`;
+                              const monthKey = tx.month || selectedMonth;
+                              const monthItems = getMonthItems(monthKey);
+                              const selectedVal = tx.targetItemId && monthItems.some(it => it.id === tx.targetItemId)
+                                ? `item:${tx.targetItemId}`
+                                : `cat:${tx.category || 'other'}`;
+                              const monthLabel = formatMonthShort(monthKey);
+                              return `<select onchange="setPlaidTxCategory('${esc(tx.transaction_id)}', this.value)"
                                   aria-label="Category for ${esc(tx.name)}"
                                   class="px-1.5 py-0.5 rounded-lg bg-[var(--background)] border border-[var(--border)] text-xs font-semibold focus:outline-none max-w-full"
                                   style="color:${catMeta.color};">
-                                  ${CATEGORIES.map(c => `<option value="${c.id}" ${c.id === (tx.category || 'other') ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
-                                </select>`}
+                                  ${monthItems.length > 0 ? `<optgroup label="${esc(monthLabel)} categories">
+                                    ${monthItems.map(it => {
+                                      const val = `item:${it.id}`;
+                                      return `<option value="${esc(val)}" ${selectedVal === val ? 'selected' : ''}>${esc(it.name)}</option>`;
+                                    }).join('')}
+                                  </optgroup>` : ''}
+                                  <optgroup label="Broad category">
+                                    ${CATEGORIES.map(c => {
+                                      const val = `cat:${c.id}`;
+                                      return `<option value="${esc(val)}" ${selectedVal === val ? 'selected' : ''}>${esc(c.name)}</option>`;
+                                    }).join('')}
+                                  </optgroup>
+                                </select>`;
+                            })()}
                           </div>
                           ${badge ? `<span class="shrink-0">${badge}</span>` : ''}
                         </div>
@@ -3029,10 +3047,30 @@
     renderModal();
   };
 
-  window.setPlaidTxCategory = (txId, catId) => {
-    if (!plaidSyncSession || !CAT_MAP[catId]) return;
+  window.setPlaidTxCategory = (txId, selection) => {
+    if (!plaidSyncSession) return;
     const entry = (plaidSyncSession.classified || []).find(e => e.tx && e.tx.transaction_id === txId);
     if (!entry) return;
+    const raw = String(selection || '');
+
+    if (raw.startsWith('item:')) {
+      const targetId = raw.slice(5);
+      const monthItems = getMonthItems(entry.tx.month || selectedMonth);
+      const target = monthItems.find(it => it.id === targetId);
+      if (!target) return;
+      entry.tx.targetItemId = target.id;
+      entry.tx.category = CAT_MAP[target.category] ? target.category : 'other';
+      entry.tx.type = target.type === 'income' ? 'income' : (target.type === 'contribution' ? 'contribution' : 'expense');
+      if (entry.tx.type === 'contribution') {
+        entry.tx.amount = Math.abs(Number(entry.tx.amount) || 0);
+      }
+      renderModal();
+      return;
+    }
+
+    const catId = raw.startsWith('cat:') ? raw.slice(4) : raw;
+    if (!CAT_MAP[catId]) return;
+    entry.tx.targetItemId = null;
     entry.tx.category = catId;
     if (catId === 'savings') {
       entry.tx.type = 'contribution';
@@ -3096,7 +3134,19 @@
       const shortDate = tx.date && tx.date.length >= 10 ? tx.date.slice(5) : (tx.date || '');
       const desc = shortDate ? `${tx.name} (${shortDate})` : tx.name;
 
-      if (plaidSyncSession.groupByCategory) {
+      const explicitParent = tx.targetItemId ? list.find(it => it.id === tx.targetItemId) : null;
+      if (explicitParent) {
+        if (!Array.isArray(explicitParent.subItems)) explicitParent.subItems = [];
+        explicitParent.subItems.push({
+          id: uid(),
+          description: desc,
+          amount: tx.amount,
+          at: new Date().toISOString(),
+          plaidId: tx.transaction_id,
+        });
+        explicitParent.amount = round2((Number(explicitParent.amount) || 0) + tx.amount);
+        expandedSubItems.add(explicitParent.id);
+      } else if (plaidSyncSession.groupByCategory) {
         let parent = list.find(it => it.type === tx.type && it.category === tx.category);
         if (!parent) {
           parent = {

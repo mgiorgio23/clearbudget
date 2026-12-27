@@ -70,7 +70,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = 'v24';
+  const APP_VERSION = 'v25';
   const STORAGE_KEY = 'clearbudget_state_v1';
   const AUTO_BACKUP_KEY = 'clearbudget_auto_backup_v1';
   const BACKUP_META_KEY = 'clearbudget_backup_meta_v1';
@@ -1492,6 +1492,7 @@
               ${subs.map(sub => {
                 const subAmtText = Number(sub.amount) === 0 ? '' : String(Number(sub.amount));
                 const isMoving = movingSubItemId === sub.id;
+                const rowTargets = getMonthItems(selectedMonth).filter(x => x.id !== item.id);
                 const moveTargets = CATEGORIES.filter(c => c.id !== item.category);
                 return `
                   <div class="py-2 space-y-2">
@@ -1517,15 +1518,31 @@
                       </button>
                     </div>
                     ${isMoving ? `
-                      <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-2 space-y-1.5">
-                        <div class="text-xs font-semibold text-[var(--muted-foreground)]">Move to category:</div>
-                        <div class="flex flex-wrap gap-1.5">
-                          ${moveTargets.map(c => `
-                            <button onclick="moveSubItemToCategory('${item.id}', '${sub.id}', '${c.id}')"
-                              class="px-2.5 py-1 rounded-full text-xs font-semibold border border-[var(--border)] bg-[var(--card)] flex items-center gap-1.5">
-                              <span class="w-2 h-2 rounded-full shrink-0" style="background:${c.color};"></span>
-                              ${esc(c.name)}
-                            </button>`).join('')}
+                      <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-2 space-y-2">
+                        ${rowTargets.length > 0 ? `
+                          <div class="space-y-1.5">
+                            <div class="text-xs font-semibold text-[var(--muted-foreground)]">Move to ${esc(formatMonthShort(selectedMonth))} row:</div>
+                            <div class="flex flex-wrap gap-1.5">
+                              ${rowTargets.map(r => {
+                                const rm = CAT_MAP[r.category] || CAT_MAP.other;
+                                return `<button onclick="moveSubItemToRow('${item.id}', '${sub.id}', '${r.id}')"
+                                  class="px-2.5 py-1 rounded-full text-xs font-semibold border border-[var(--border)] bg-[var(--card)] flex items-center gap-1.5">
+                                  <span class="w-2 h-2 rounded-full shrink-0" style="background:${rm.color};"></span>
+                                  ${esc(r.name)}
+                                </button>`;
+                              }).join('')}
+                            </div>
+                          </div>` : ''}
+                        <div class="space-y-1.5${rowTargets.length > 0 ? ' pt-1.5 border-t border-[var(--border)]' : ''}">
+                          <div class="text-xs font-semibold text-[var(--muted-foreground)]">Or broad category:</div>
+                          <div class="flex flex-wrap gap-1.5">
+                            ${moveTargets.map(c => `
+                              <button onclick="moveSubItemToCategory('${item.id}', '${sub.id}', '${c.id}')"
+                                class="px-2.5 py-1 rounded-full text-xs font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] flex items-center gap-1.5">
+                                <span class="w-2 h-2 rounded-full shrink-0" style="background:${c.color};"></span>
+                                ${esc(c.name)}
+                              </button>`).join('')}
+                          </div>
                         </div>
                       </div>` : ''}
                   </div>`;
@@ -2499,6 +2516,40 @@
   window.toggleMoveSubItem = (subId) => {
     movingSubItemId = movingSubItemId === subId ? null : subId;
     renderModal();
+  };
+
+  window.moveSubItemToRow = (itemId, subId, targetItemId) => {
+    const list = ensureMonth(selectedMonth);
+    const source = list.find(x => x.id === itemId);
+    const dest = list.find(x => x.id === targetItemId);
+    if (!source || !dest || source.id === dest.id || !Array.isArray(source.subItems)) {
+      movingSubItemId = null;
+      renderModal();
+      return;
+    }
+    const subIdx = source.subItems.findIndex(s => s.id === subId);
+    if (subIdx === -1) return;
+
+    const [sub] = source.subItems.splice(subIdx, 1);
+    const amt = Number(sub.amount) || 0;
+    if (amt !== 0) {
+      source.amount = round2((Number(source.amount) || 0) - amt);
+      if (source.type === 'contribution' || source.category === 'savings') {
+        source.amount = Math.abs(source.amount);
+      }
+    }
+    if (source.subItems.length === 0) expandedSubItems.delete(source.id);
+
+    if (!Array.isArray(dest.subItems)) dest.subItems = [];
+    const movedAmt = (dest.type === 'contribution' || dest.category === 'savings') ? Math.abs(amt) : amt;
+    dest.subItems.push({ ...sub, amount: movedAmt });
+    dest.amount = round2((Number(dest.amount) || 0) + movedAmt);
+    expandedSubItems.add(dest.id);
+
+    movingSubItemId = null;
+    saveState();
+    showToast(`Moved to ${dest.name}`);
+    render();
   };
 
   window.moveSubItemToCategory = (itemId, subId, targetCatId) => {

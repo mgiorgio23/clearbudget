@@ -1,4 +1,4 @@
-const CACHE_NAME = 'clearbudget-pwa-v23';
+const CACHE_NAME = 'clearbudget-pwa-v24';
 const CORE_ASSETS = [
   './',
   './index.html',

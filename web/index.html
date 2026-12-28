@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -12,17 +12,22 @@
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="./icons/icon-512.png" />
   <link rel="stylesheet" href="./styles.css" />
   <script src="./spreadsheet-import.js" defer></script>
   <script src="./plaid-client.js" defer></script>
+  <script src="./cloud-sync.js" defer></script>
 </head>
 <body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
-  <div id="app" class="max-w-xl mx-auto min-h-full relative pb-28">
+  <!-- macOS / Desktop Sidebar (>= 900px) -->
+  <aside id="desktop-sidebar" class="cb-sidebar" aria-label="Sidebar Navigation"></aside>
+
+  <div id="app" class="cb-shell max-w-xl mx-auto min-h-full relative pb-28">
     <!-- Frozen Top Header -->
     <header class="cb-header">
-      <div class="max-w-xl mx-auto px-4 pb-2.5 flex items-center justify-between gap-2">
+      <div class="cb-header-inner max-w-xl mx-auto px-4 pb-2.5 flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
-          <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background: var(--cb-accent);"></span>
+          <span class="w-2.5 h-2.5 rounded-full shrink-0 cb-mobile-only" style="background: var(--cb-accent);"></span>
           <h1 id="header-title" class="text-xl font-bold tracking-tight truncate">ClearBudget</h1>
         </div>
         <div id="header-actions" class="flex items-center gap-2 shrink-0"></div>
@@ -32,8 +37,8 @@
     <!-- Main Content -->
     <main id="content" class="cb-main px-4 space-y-4"></main>
 
-    <!-- Bottom Tab Bar -->
-    <nav class="fixed bottom-0 left-0 right-0 z-30 bg-[var(--background)]/95 backdrop-blur-md border-t border-[var(--border)] safe-pb">
+    <!-- Bottom Tab Bar (Mobile / iPhone) -->
+    <nav class="cb-bottom-nav fixed bottom-0 left-0 right-0 z-30 bg-[var(--background)]/95 backdrop-blur-md border-t border-[var(--border)] safe-pb">
       <div class="max-w-xl mx-auto grid grid-cols-4 pt-1.5 px-2">
         <button data-tab="budget" onclick="switchTab('budget')" class="tab-btn flex flex-col items-center gap-1 py-1 text-xs font-semibold">
           <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
@@ -62,6 +67,14 @@
       </div>
     </div>
 
+    <!-- Drag & Drop Import Overlay (Mac Finder) -->
+    <div id="drop-overlay" class="hidden cb-drop-overlay" aria-hidden="true">
+      <div class="cb-drop-card space-y-2">
+        <div class="text-lg font-bold tracking-tight" style="color: var(--cb-accent);">Drop to Import</div>
+        <p class="text-xs text-[var(--muted-foreground)] leading-snug">Drop an Excel (<code>.xlsx</code>), CSV, or <code>clearbudget-backup.json</code> file anywhere on ClearBudget.</p>
+      </div>
+    </div>
+
     <!-- Toast -->
     <div id="toast" class="hidden fixed cb-toast left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full bg-[var(--card)] border border-[var(--border)] shadow-lg text-xs font-semibold"></div>
   </div>
@@ -70,7 +83,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = 'v25';
+  const APP_VERSION = 'v26';
   const STORAGE_KEY = 'clearbudget_state_v1';
   const AUTO_BACKUP_KEY = 'clearbudget_auto_backup_v1';
   const BACKUP_META_KEY = 'clearbudget_backup_meta_v1';
@@ -399,7 +412,59 @@
     saveBackupMeta();
   }
 
-  function saveState() {
+  const CLOUD_SYNC_KEY = 'clearbudget_cloud_sync_v1';
+  let cloudSyncTimer = null;
+  let cloudSyncBusy = false;
+  let cloudSyncConflict = null;
+  let showSetupPasteBox = false;
+
+  function loadCloudSyncCfg() {
+    try {
+      const raw = localStorage.getItem(CLOUD_SYNC_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') {
+          return {
+            enabled: Boolean(p.enabled),
+            passphrase: String(p.passphrase || ''),
+            deviceId: typeof p.deviceId === 'string' && p.deviceId ? p.deviceId : ('dev_' + Math.random().toString(36).slice(2, 10)),
+            lastRevision: Number(p.lastRevision) || 0,
+            lastSyncedAt: typeof p.lastSyncedAt === 'string' ? p.lastSyncedAt : null,
+            pendingPush: Boolean(p.pendingPush),
+            lastError: typeof p.lastError === 'string' ? p.lastError : null,
+          };
+        }
+      }
+    } catch {}
+    const fresh = {
+      enabled: false,
+      passphrase: '',
+      deviceId: 'dev_' + Math.random().toString(36).slice(2, 10),
+      lastRevision: 0,
+      lastSyncedAt: null,
+      pendingPush: false,
+      lastError: null,
+    };
+    try { localStorage.setItem(CLOUD_SYNC_KEY, JSON.stringify(fresh)); } catch {}
+    return fresh;
+  }
+
+  let cloudSyncCfg = loadCloudSyncCfg();
+  function saveCloudSyncCfg() {
+    try {
+      localStorage.setItem(CLOUD_SYNC_KEY, JSON.stringify(cloudSyncCfg));
+    } catch {}
+  }
+
+  function isCloudSyncConfigured() {
+    return Boolean(
+      cloudSyncCfg.enabled &&
+      plaidCfg && plaidCfg.workerUrl && plaidCfg.passcode &&
+      cloudSyncCfg.passphrase && cloudSyncCfg.passphrase.length >= 6
+    );
+  }
+
+  function saveState({ skipCloudPush = false } = {}) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       if (hasMeaningfulData(state)) {
@@ -409,6 +474,12 @@
       }
     } catch {
       storageAvailable = false;
+    }
+    if (!skipCloudPush && isCloudSyncConfigured()) {
+      cloudSyncCfg.pendingPush = true;
+      saveCloudSyncCfg();
+      scheduleCloudPush();
+      updateSyncIndicators();
     }
   }
 
@@ -427,7 +498,7 @@
   let currentTab = 'budget';
   let selectedMonth = currentMonthKey();
   let filterType = 'all'; // 'all' | 'income' | 'expense'
-  let activeModal = null; // null | 'adjust' | 'addItem' | 'settings' | 'categoryLimits' | 'billModal' | 'goalModal'
+  let activeModal = null; // null | 'adjust' | 'addItem' | 'settings' | 'categoryLimits' | 'billModal' | 'goalModal' | 'syncConflict' | 'shortcuts'
   let adjustingItemId = null;
   let editingBillId = null;
   let editingGoalId = null;
@@ -443,18 +514,23 @@
   let lockedScrollY = 0;
 
   function setModalScrollLock(locked) {
+    const isDesktop = window.matchMedia && window.matchMedia('(min-width: 900px) and (pointer: fine)').matches;
     if (locked && !isScrollLocked) {
       lockedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
       isScrollLocked = true;
       document.documentElement.classList.add('modal-open');
-      document.body.classList.add('modal-open');
-      document.body.style.top = `-${lockedScrollY}px`;
+      if (!isDesktop) {
+        document.body.classList.add('modal-open');
+        document.body.style.top = `-${lockedScrollY}px`;
+      }
     } else if (!locked && isScrollLocked) {
       isScrollLocked = false;
       document.documentElement.classList.remove('modal-open');
-      document.body.classList.remove('modal-open');
-      document.body.style.top = '';
-      window.scrollTo(0, lockedScrollY);
+      if (document.body.classList.contains('modal-open')) {
+        document.body.classList.remove('modal-open');
+        document.body.style.top = '';
+        window.scrollTo(0, lockedScrollY);
+      }
     }
   }
   let importSession = null; // { fileName, sheets, sheetIndex, mapping, defaultType, groupDuplicates, mode, targetMonth }
@@ -462,7 +538,7 @@
   const PLAID_STATUS_KEY = 'clearbudget_plaid_status_v1';
   const DEFAULT_PLAID_MIN_DATE = '2026-12-15';
   let plaidCfg = loadPlaidCfg();
-  let plaidStatus = loadPlaidStatus(); // { ok, env, linked, institution, last_sync, queued_count, last_cron_sync, last_cron_error }
+  let plaidStatus = loadPlaidStatus(); // { ok, env, linked, institution, last_sync, queued_count, last_cron_sync, last_cron_error, cloud_sync }
   let plaidBusy = false;
   let plaidSyncSession = null; // { transactions, accounts, includeTransfers, groupByCategory, institution, fromQueue }
 
@@ -520,7 +596,7 @@
     el.textContent = msg;
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 2000);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 2200);
   }
 
   function getMonthItems(key) {
@@ -566,8 +642,51 @@
     };
   }
 
+  function getCloudSyncIndicator() {
+    if (cloudSyncConflict) {
+      return { dotClass: 'conflict', label: 'Sync conflict', title: 'Click to resolve sync conflict between devices' };
+    }
+    if (!isCloudSyncConfigured()) {
+      return { dotClass: '', label: 'Local only', title: 'Set up encrypted iPhone ↔ Mac sync in Settings' };
+    }
+    if (cloudSyncBusy) {
+      return { dotClass: 'syncing', label: 'Syncing…', title: 'Syncing encrypted budget with Cloudflare' };
+    }
+    if (cloudSyncCfg.lastError) {
+      return { dotClass: 'error', label: 'Sync issue', title: cloudSyncCfg.lastError };
+    }
+    if (cloudSyncCfg.pendingPush) {
+      return { dotClass: 'pending', label: navigator.onLine === false ? 'Offline' : 'Saving…', title: 'Changes waiting to sync' };
+    }
+    return {
+      dotClass: 'synced',
+      label: 'Synced',
+      title: cloudSyncCfg.lastSyncedAt ? `Encrypted sync · ${formatRelativeBackupTime(cloudSyncCfg.lastSyncedAt)}` : 'Encrypted sync active',
+    };
+  }
+
+  function renderSyncPillHTML(compact = false) {
+    const info = getCloudSyncIndicator();
+    const clickAction = cloudSyncConflict
+      ? "openSyncConflictModal()"
+      : (isCloudSyncConfigured() ? "syncCloudNow({ silent: false })" : "openSettings()");
+    return `
+      <button onclick="${clickAction}" class="cb-sync-pill" title="${esc(info.title)}" aria-label="${esc(info.label)}">
+        <span class="cb-sync-dot ${info.dotClass}"></span>
+        <span>${esc(compact && !isCloudSyncConfigured() ? 'Sync' : info.label)}</span>
+      </button>`;
+  }
+
+  function updateSyncIndicators() {
+    const hdrWrap = document.getElementById('hdr-sync-wrap');
+    if (hdrWrap) hdrWrap.innerHTML = renderSyncPillHTML(true);
+    const sbWrap = document.getElementById('sidebar-sync-wrap');
+    if (sbWrap) sbWrap.innerHTML = renderSyncPillHTML(false);
+  }
+
   function render() {
     renderTabBar();
+    renderSidebar();
     renderHeader();
     renderContent();
     renderModal();
@@ -580,11 +699,100 @@
     });
   }
 
+  function renderSidebar() {
+    const el = document.getElementById('desktop-sidebar');
+    if (!el) return;
+    const isCurrent = selectedMonth === currentMonthKey();
+    const navItem = (id, label, keyHint, iconSvg) => {
+      const active = currentTab === id;
+      return `
+        <button onclick="switchTab('${id}')" class="cb-sidebar-nav-btn ${active ? 'active' : ''}">
+          <span class="flex items-center gap-2.5 min-w-0">
+            ${iconSvg}
+            <span class="truncate">${label}</span>
+          </span>
+          <span class="cb-kbd">${keyHint}</span>
+        </button>`;
+    };
+
+    el.innerHTML = `
+      <div class="flex items-center justify-between gap-2 px-2 pt-0.5">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background: var(--cb-accent);"></span>
+          <span class="text-base font-bold tracking-tight truncate">ClearBudget</span>
+        </div>
+        <span class="text-xs font-semibold text-[var(--muted-foreground)] tabular">${esc(APP_VERSION)}</span>
+      </div>
+
+      <div id="sidebar-sync-wrap" class="px-1">${renderSyncPillHTML(false)}</div>
+
+      <div class="space-y-1">
+        ${navItem('budget', 'Budget', '1', '<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>')}
+        ${navItem('bills', 'Bills & Subs', '2', '<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>')}
+        ${navItem('goals', 'Savings Goals', '3', '<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></svg>')}
+        ${navItem('months', 'Overview', '4', '<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 14 4-4 4 4 5-6"/></svg>')}
+      </div>
+
+      <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-2.5 space-y-2">
+        <div class="flex items-center justify-between gap-1">
+          <button onclick="changeMonth(-1)" class="w-8 h-8 rounded-lg hover:bg-[var(--background)] flex items-center justify-center" title="Previous month ([)" aria-label="Previous month">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <div class="text-center min-w-0 flex-1">
+            <div class="text-xs font-bold truncate">${esc(formatMonthLabel(selectedMonth))}</div>
+            ${!isCurrent
+              ? `<button onclick="jumpToCurrentMonth()" class="text-xs font-semibold" style="color: var(--cb-accent);">Today</button>`
+              : `<div class="text-xs text-[var(--muted-foreground)]">Current</div>`}
+          </div>
+          <button onclick="changeMonth(1)" class="w-8 h-8 rounded-lg hover:bg-[var(--background)] flex items-center justify-center" title="Next month (])" aria-label="Next month">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="border-t border-[var(--border)] pt-3 space-y-1">
+        <div class="px-2 pb-1 text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Quick Actions</div>
+        <button onclick="openAddItem('${filterType === 'income' ? 'income' : 'expense'}')" class="cb-sidebar-action">
+          <span>+ Add Budget Item</span>
+          <span class="cb-kbd">N</span>
+        </button>
+        <label class="cb-sidebar-action">
+          <span>Import Excel / CSV</span>
+          <input type="file" accept=".xlsx,.csv,.tsv,.txt,.numbers,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" onchange="handleSpreadsheetUpload(event)" class="hidden" />
+        </label>
+        <button onclick="exportData()" class="cb-sidebar-action">
+          <span>Export Backup</span>
+          <span class="cb-kbd">⌘E</span>
+        </button>
+        <button onclick="openSettings()" class="cb-sidebar-action">
+          <span>Settings & Sync</span>
+          <span class="cb-kbd">⌘,</span>
+        </button>
+      </div>
+
+      <div class="flex-1"></div>
+
+      <div class="border-t border-[var(--border)] pt-2.5 flex items-center justify-between gap-2 px-1">
+        <button onclick="openShortcutsModal()" class="text-xs font-semibold text-[var(--muted-foreground)] hover:text-[var(--foreground)] flex items-center gap-1.5">
+          <span class="cb-kbd">?</span>
+          <span>Shortcuts</span>
+        </button>
+        <span class="text-xs text-[var(--muted-foreground)]">Drop files to import</span>
+      </div>`;
+  }
+
   function renderHeader() {
-    const titles = { budget: 'ClearBudget', bills: 'Bills & Subs', goals: 'Savings Goals', months: 'Overview' };
-    document.getElementById('header-title').textContent = titles[currentTab] || 'ClearBudget';
+    const titles = { budget: 'Budget', bills: 'Bills & Subs', goals: 'Savings Goals', months: 'Overview' };
+    const isDesktop = window.matchMedia && window.matchMedia('(min-width: 900px)').matches;
+    document.getElementById('header-title').textContent = isDesktop
+      ? (currentTab === 'budget' ? formatMonthLabel(selectedMonth) : (titles[currentTab] || 'ClearBudget'))
+      : (currentTab === 'budget' ? 'ClearBudget' : (titles[currentTab] || 'ClearBudget'));
+
+    const addDefaultType = filterType === 'income' ? 'income' : 'expense';
     document.getElementById('header-actions').innerHTML = `
-      <button onclick="openSettings()" class="p-2 rounded-xl hover:bg-[var(--card)]" aria-label="Settings">
+      <span id="hdr-sync-wrap" class="cb-mobile-only">${renderSyncPillHTML(true)}</span>
+      <button onclick="openAddItem('${addDefaultType}')" class="cb-desktop-only px-3 py-1.5 rounded-full text-xs font-bold text-white" style="background: var(--cb-accent);" title="Add item (N)">+ Add Item</button>
+      <button onclick="openSettings()" class="p-2 rounded-xl hover:bg-[var(--card)]" aria-label="Settings" title="Settings (⌘,)">
         <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>`;
   }
@@ -707,7 +915,7 @@
           : '';
 
     const monthBar = `
-      <section class="flex items-center justify-between gap-2">
+      <section class="cb-mobile-only flex items-center justify-between gap-2">
         <button onclick="changeMonth(-1)" class="w-10 h-10 rounded-xl bg-[var(--card)] border border-[var(--border)] flex items-center justify-center shrink-0" aria-label="Previous month">
           <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m15 18-6-6 6-6"/></svg>
         </button>
@@ -774,22 +982,39 @@
         </div>`
       : '';
 
+    const conflictBanner = cloudSyncConflict
+      ? `<div class="rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2" style="background: var(--cb-expense-soft); border: 1px solid var(--cb-expense);">
+          <div class="min-w-0">
+            <div class="text-xs font-bold" style="color: var(--cb-expense);">Sync conflict between devices</div>
+            <div class="text-xs text-[var(--muted-foreground)] truncate">Both this device and the cloud have newer edits.</div>
+          </div>
+          <button onclick="openSyncConflictModal()" class="px-3 py-1.5 rounded-full text-xs font-bold text-white shrink-0" style="background: var(--cb-expense);">Resolve</button>
+        </div>`
+      : '';
+
     return `
+      ${conflictBanner}
       ${storageNotice}
       ${queueBanner}
       ${monthBar}
-      ${renderSummaryCardHTML(selectedMonth)}
-      <div id="cat-limits-wrap">${renderCategoryLimitsCardHTML(selectedMonth)}</div>
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5">
-          ${filterPill('all', 'All')}
-          ${filterPill('income', 'Income')}
-          ${filterPill('expense', 'Expenses')}
+      <div class="cb-budget-grid">
+        <div class="cb-budget-aside">
+          ${renderSummaryCardHTML(selectedMonth)}
+          <div id="cat-limits-wrap">${renderCategoryLimitsCardHTML(selectedMonth)}</div>
         </div>
-        <button onclick="openAddItem('${addDefaultType}')" class="px-3 py-1.5 rounded-full text-xs font-bold text-white shrink-0 whitespace-nowrap" style="background: var(--cb-accent);">+ Add</button>
+        <div class="cb-budget-primary">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5">
+              ${filterPill('all', 'All')}
+              ${filterPill('income', 'Income')}
+              ${filterPill('expense', 'Expenses')}
+            </div>
+            <button onclick="openAddItem('${addDefaultType}')" class="px-3 py-1.5 rounded-full text-xs font-bold text-white shrink-0 whitespace-nowrap" style="background: var(--cb-accent);">+ Add</button>
+          </div>
+          ${listHTML}
+          ${contribSection}
+        </div>
       </div>
-      ${listHTML}
-      ${contribSection}
     `;
   }
 
@@ -813,7 +1038,7 @@
       : '';
 
     return `
-      <div class="px-3.5 py-2.5">
+      <div class="px-3.5 py-2.5 cb-row-hover">
         <div class="flex items-center gap-2">
           <div class="flex items-center gap-2 min-w-0 flex-1">
             <button onclick="openAdjustModal('${item.id}', ${isInc ? 1 : -1})" class="flex items-center gap-2.5 min-w-0 flex-1 text-left py-1" aria-label="Edit ${esc(item.name)}">
@@ -988,7 +1213,7 @@
       const hasHike = s.price_change_pct >= 3;
       const isManual = s.source === 'manual';
       return `
-        <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+        <div class="px-3.5 py-2.5 flex items-center justify-between gap-2 cb-row-hover">
           <button onclick="${isManual ? `openBillModal('${esc(s.stream_id)}')` : `addRecurringToMonth('${esc(s.stream_id)}')`}" class="flex items-center gap-2.5 min-w-0 flex-1 text-left">
             <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${s.type === 'income' ? 'var(--cb-income)' : meta.color};"></span>
             <div class="min-w-0">
@@ -1015,51 +1240,57 @@
       : '';
 
     return `
-      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
-        <div class="flex items-end justify-between gap-2">
-          <div>
-            <div class="text-xs font-medium text-[var(--muted-foreground)]">Monthly Recurring Bills</div>
-            <div class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color: var(--cb-expense);">${formatMoney(monthlyTotal)}</div>
-          </div>
-          <div class="text-right text-xs text-[var(--muted-foreground)] tabular">
-            <div><strong class="text-[var(--foreground)]">${formatMoney(annualTotal)}</strong> / yr</div>
-            <div>${upcomingCount} due in 30d</div>
-          </div>
+      <div class="cb-bills-grid">
+        <div class="cb-bills-aside">
+          <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+            <div class="flex items-end justify-between gap-2">
+              <div>
+                <div class="text-xs font-medium text-[var(--muted-foreground)]">Monthly Recurring Bills</div>
+                <div class="text-3xl font-bold tabular tracking-tight mt-0.5" style="color: var(--cb-expense);">${formatMoney(monthlyTotal)}</div>
+              </div>
+              <div class="text-right text-xs text-[var(--muted-foreground)] tabular">
+                <div><strong class="text-[var(--foreground)]">${formatMoney(annualTotal)}</strong> / yr</div>
+                <div>${upcomingCount} due in 30d</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <button onclick="openBillModal(null)" class="py-2.5 px-3 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">+ Add Bill</button>
+              <button onclick="refreshPlaidRecurring()" ${plaidRecurringBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">${plaidRecurringBusy ? 'Detecting…' : (plaidStatus?.linked ? 'Detect from Chase' : 'Link Chase First')}</button>
+            </div>
+            ${state.recurringPlaid?.fetchedAt ? `<div class="text-xs text-[var(--muted-foreground)]">Last checked: ${esc(new Date(state.recurringPlaid.fetchedAt).toLocaleString())}</div>` : ''}
+          </section>
+
+          ${plaidNote}
+
+          ${recurringIncome.length > 0 ? `
+            <section class="space-y-2">
+              <h2 class="text-sm font-bold px-0.5">Recurring Income (${recurringIncome.length})</h2>
+              <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${recurringIncome.map(renderBillRow).join('')}</div>
+            </section>` : ''}
         </div>
-        <div class="grid grid-cols-2 gap-2">
-          <button onclick="openBillModal(null)" class="py-2.5 px-3 rounded-xl text-xs font-bold text-white" style="background: var(--cb-accent);">+ Add Bill</button>
-          <button onclick="refreshPlaidRecurring()" ${plaidRecurringBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">${plaidRecurringBusy ? 'Detecting…' : (plaidStatus?.linked ? 'Detect from Chase' : 'Link Chase First')}</button>
+
+        <div class="cb-bills-primary">
+          <section class="space-y-2">
+            <h2 class="text-sm font-bold px-0.5">Active Bills & Subscriptions (${activeBills.length})</h2>
+            ${activeBills.length === 0
+              ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center space-y-1.5">
+                  <div class="text-sm font-semibold">No recurring bills yet</div>
+                  <p class="text-xs text-[var(--muted-foreground)]">Tap <strong>Detect from Chase</strong> to auto-find subscriptions, or add one manually.</p>
+                </div>`
+              : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${activeBills.map(renderBillRow).join('')}</div>`}
+            ${activeBills.some(b => b.source === 'plaid') ? `<p class="text-xs text-[var(--muted-foreground)] px-0.5">Tap a Chase row to add it into ${esc(formatMonthShort(selectedMonth))}.</p>` : ''}
+          </section>
+
+          ${inactive.length > 0 ? `
+            <details class="cb-details bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5">
+              <summary class="flex items-center justify-between text-xs font-semibold text-[var(--muted-foreground)]">
+                <span>Paused / Inactive (${inactive.length})</span>
+                <svg class="w-4 h-4 cb-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div class="divide-y divide-[var(--border)] pt-2">${inactive.map(renderBillRow).join('')}</div>
+            </details>` : ''}
         </div>
-        ${state.recurringPlaid?.fetchedAt ? `<div class="text-xs text-[var(--muted-foreground)]">Last checked: ${esc(new Date(state.recurringPlaid.fetchedAt).toLocaleString())}</div>` : ''}
-      </section>
-
-      ${plaidNote}
-
-      <section class="space-y-2">
-        <h2 class="text-sm font-bold px-0.5">Active Bills & Subscriptions (${activeBills.length})</h2>
-        ${activeBills.length === 0
-          ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-6 text-center space-y-1.5">
-              <div class="text-sm font-semibold">No recurring bills yet</div>
-              <p class="text-xs text-[var(--muted-foreground)]">Tap <strong>Detect from Chase</strong> to auto-find subscriptions, or add one manually.</p>
-            </div>`
-          : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${activeBills.map(renderBillRow).join('')}</div>`}
-        ${activeBills.some(b => b.source === 'plaid') ? `<p class="text-xs text-[var(--muted-foreground)] px-0.5">Tap a Chase row to add it into ${esc(formatMonthShort(selectedMonth))}.</p>` : ''}
-      </section>
-
-      ${recurringIncome.length > 0 ? `
-        <section class="space-y-2 pt-1">
-          <h2 class="text-sm font-bold px-0.5">Recurring Income (${recurringIncome.length})</h2>
-          <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl divide-y divide-[var(--border)] overflow-hidden">${recurringIncome.map(renderBillRow).join('')}</div>
-        </section>` : ''}
-
-      ${inactive.length > 0 ? `
-        <details class="cb-details bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5">
-          <summary class="flex items-center justify-between text-xs font-semibold text-[var(--muted-foreground)]">
-            <span>Paused / Inactive (${inactive.length})</span>
-            <svg class="w-4 h-4 cb-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
-          </summary>
-          <div class="divide-y divide-[var(--border)] pt-2">${inactive.map(renderBillRow).join('')}</div>
-        </details>` : ''}
+      </div>
     `;
   }
 
@@ -1083,7 +1314,7 @@
         }
       }
       return `
-        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5 cb-row-hover">
           <div class="flex items-center justify-between gap-2">
             <button onclick="openGoalModal('${esc(g.id)}')" class="flex items-center gap-2.5 min-w-0 flex-1 text-left">
               <span class="w-3 h-3 rounded-full shrink-0" style="background:${esc(g.color || '#0f766e')};"></span>
@@ -1129,7 +1360,7 @@
             <div class="text-sm font-semibold">No savings goals yet</div>
             <p class="text-xs text-[var(--muted-foreground)]">Create sinking funds like Emergency Fund, Vacation, or Car to track progress over time.</p>
           </div>`
-        : `<div class="space-y-2.5">${cards}</div>`}
+        : `<div class="cb-goals-cards">${cards}</div>`}
     `;
   }
 
@@ -1359,7 +1590,7 @@
 
     return `
       ${renderBalancesCardHTML()}
-      <section class="grid grid-cols-2 gap-2.5">
+      <section class="cb-kpi-grid">
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3">
           <div class="text-xs font-medium text-[var(--muted-foreground)]">Total Savings</div>
           <div class="text-lg font-bold tabular mt-0.5" style="color:${totalSavings >= 0 ? 'var(--cb-income)' : 'var(--cb-expense)'};">${formatMoney(totalSavings)}</div>
@@ -1382,61 +1613,63 @@
         </div>
       </section>
 
-      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
-        <div class="flex items-center justify-between gap-2 flex-wrap">
-          <h2 class="text-sm font-bold">${useContrib ? 'Cumulative Contributions' : 'Cumulative Savings'}</h2>
-          <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
-            ${modeBtn('savings', 'Savings')}
-            ${modeBtn('contrib', '401(k)+')}
+      <div class="cb-charts-grid">
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <h2 class="text-sm font-bold">${useContrib ? 'Cumulative Contributions' : 'Cumulative Savings'}</h2>
+            <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
+              ${modeBtn('savings', 'Savings')}
+              ${modeBtn('contrib', '401(k)+')}
+            </div>
           </div>
-        </div>
-        <div class="w-full">${cumSvg}</div>
-      </section>
+          <div class="w-full">${cumSvg}</div>
+        </section>
 
-      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
-        <div class="flex items-center justify-between gap-2">
-          <h2 class="text-sm font-bold">${useContrib ? 'Monthly Contributions' : 'Monthly Savings'}</h2>
-          <span class="text-xs font-semibold tabular" style="color:${lineColor};">${useContrib ? '401(k), IRA & more' : 'Income − Expenses'}</span>
-        </div>
-        <svg viewBox="0 0 340 132" class="w-full">
-          <line x1="16" y1="${zeroY.toFixed(1)}" x2="324" y2="${zeroY.toFixed(1)}" stroke="currentColor" opacity="0.18" stroke-width="1"></line>
-          ${mSvgBars}
-        </svg>
-      </section>
-
-      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm font-bold">Income vs. Expenses</h2>
-          <div class="flex items-center gap-3 text-xs text-[var(--muted-foreground)]">
-            <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#16a34a;"></span>In</span>
-            <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#e11d48;"></span>Out</span>
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-sm font-bold">${useContrib ? 'Monthly Contributions' : 'Monthly Savings'}</h2>
+            <span class="text-xs font-semibold tabular" style="color:${lineColor};">${useContrib ? '401(k), IRA & more' : 'Income − Expenses'}</span>
           </div>
-        </div>
-        <div class="w-full overflow-x-auto">
-          <svg viewBox="0 0 336 132" class="w-full" style="min-width:260px;">
-            <line x1="12" y1="104" x2="324" y2="104" stroke="currentColor" opacity="0.15" stroke-width="1"></line>
-            ${svgBars}
+          <svg viewBox="0 0 340 132" class="w-full">
+            <line x1="16" y1="${zeroY.toFixed(1)}" x2="324" y2="${zeroY.toFixed(1)}" stroke="currentColor" opacity="0.18" stroke-width="1"></line>
+            ${mSvgBars}
           </svg>
-        </div>
-      </section>
+        </section>
 
-      <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
-        <div class="flex items-center justify-between gap-2 flex-wrap">
-          <h2 class="text-sm font-bold">Expense Breakdown</h2>
-          <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
-            ${scopeBtn('all', 'All')}
-            ${scopeBtn('month', esc(formatMonthShort(selectedMonth)))}
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-bold">Income vs. Expenses</h2>
+            <div class="flex items-center gap-3 text-xs text-[var(--muted-foreground)]">
+              <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#16a34a;"></span>In</span>
+              <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#e11d48;"></span>Out</span>
+            </div>
           </div>
-        </div>
-        <div class="space-y-2.5">${catHTML}</div>
-      </section>
+          <div class="w-full overflow-x-auto">
+            <svg viewBox="0 0 336 132" class="w-full" style="min-width:260px;">
+              <line x1="12" y1="104" x2="324" y2="104" stroke="currentColor" opacity="0.15" stroke-width="1"></line>
+              ${svgBars}
+            </svg>
+          </div>
+        </section>
+
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <h2 class="text-sm font-bold">Expense Breakdown</h2>
+            <div class="flex items-center gap-1 rounded-full bg-[var(--background)] border border-[var(--border)] p-0.5">
+              ${scopeBtn('all', 'All')}
+              ${scopeBtn('month', esc(formatMonthShort(selectedMonth)))}
+            </div>
+          </div>
+          <div class="space-y-2.5">${catHTML}</div>
+        </section>
+      </div>
 
       <section class="space-y-2.5">
         <div class="flex items-center justify-between">
           <h2 class="text-sm font-semibold text-[var(--muted-foreground)]">Tracked Months</h2>
           <button onclick="openNextNewMonth()" class="text-xs font-semibold" style="color: var(--cb-accent);">+ New Month</button>
         </div>
-        ${cards}
+        <div class="cb-months-list">${cards}</div>
       </section>`;
   }
 
@@ -2166,11 +2399,73 @@
         ${existing ? `<button onclick="deleteGoal('${esc(existing.id)}')" class="w-full py-2.5 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Delete Goal</button>` : ''}`;
     } else if (activeModal === 'settings') {
       const hasCreds = !!(plaidCfg.workerUrl && plaidCfg.passcode);
+      const syncConfigured = isCloudSyncConfigured();
+      const syncStatusLabel = cloudSyncConflict
+        ? `<span class="text-xs font-semibold" style="color: var(--cb-expense);">● Conflict</span>`
+        : syncConfigured
+          ? (cloudSyncCfg.lastError
+            ? `<span class="text-xs font-semibold" style="color: var(--cb-expense);">● Issue</span>`
+            : `<span class="text-xs font-semibold" style="color: var(--cb-income);">● Encrypted${cloudSyncCfg.lastRevision ? ` · #${cloudSyncCfg.lastRevision}` : ''}</span>`)
+          : `<span class="text-xs font-medium text-[var(--muted-foreground)]">Off</span>`;
       hdr.innerHTML = `
         <span class="w-10"></span>
         <span class="font-bold text-sm">Settings</span>
         <button onclick="closeModal()" class="text-sm font-bold" style="color: var(--cb-accent);">Done</button>`;
       body.innerHTML = `
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">iPhone ↔ Mac Cloud Sync</span>
+            ${syncStatusLabel}
+          </div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-snug">
+            End-to-end encrypted locally with <strong>AES-256-GCM</strong> before leaving your device. Your Sync Passphrase is never sent to Cloudflare.
+          </p>
+
+          ${cloudSyncConflict ? `
+            <button onclick="openSyncConflictModal()" class="w-full py-2.5 px-3 rounded-xl text-xs font-bold text-white" style="background: var(--cb-expense);">Resolve Sync Conflict</button>` : ''}
+
+          <div class="space-y-2">
+            ${!hasCreds ? `
+              <input id="sync-worker-url" type="url" value="${esc(plaidCfg.workerUrl)}" placeholder="Worker URL (https://...workers.dev)"
+                class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+              <input id="sync-passcode" type="password" value="${esc(plaidCfg.passcode)}" placeholder="Worker App Passcode"
+                class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />` : ''}
+            <input id="sync-passphrase" type="password" value="${esc(cloudSyncCfg.passphrase)}" placeholder="Sync Encryption Passphrase (6+ chars)"
+              class="w-full px-3 py-2 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none" />
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            ${syncConfigured
+              ? `<button onclick="saveAndEnableCloudSync()" ${cloudSyncBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${cloudSyncBusy ? 'Syncing…' : 'Sync Now'}</button>
+                 <button onclick="disableCloudSync()" ${cloudSyncBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold disabled:opacity-40">Turn Off</button>`
+              : `<button onclick="saveAndEnableCloudSync()" ${cloudSyncBusy ? 'disabled' : ''} class="py-2.5 px-3 rounded-xl text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">${cloudSyncBusy ? 'Connecting…' : 'Enable & Sync'}</button>
+                 <button onclick="toggleSetupPasteBox()" class="py-2.5 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Paste Setup Code</button>`}
+          </div>
+
+          ${syncConfigured ? `
+            <div class="grid grid-cols-2 gap-2">
+              <button onclick="copySyncSetupCode()" class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Copy Setup Code</button>
+              <button onclick="toggleSetupPasteBox()" class="py-2 px-3 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs font-semibold">Paste Setup Code</button>
+            </div>` : ''}
+
+          ${showSetupPasteBox ? `
+            <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-2.5 space-y-2">
+              <div class="text-xs text-[var(--muted-foreground)]">On your other device, tap <strong>Copy Setup Code</strong>, then paste it here (Universal Clipboard works between iPhone & Mac):</div>
+              <input id="sync-setup-code" type="password" placeholder="CLEARBUDGET-SYNC-V1:..."
+                class="w-full px-3 py-2 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs focus:outline-none" />
+              <div class="grid grid-cols-2 gap-2">
+                <button onclick="applySyncSetupCode()" ${cloudSyncBusy ? 'disabled' : ''} class="py-2 px-3 rounded-lg text-xs font-bold text-white disabled:opacity-40" style="background: var(--cb-accent);">Connect & Pull</button>
+                <button onclick="toggleSetupPasteBox()" class="py-2 px-3 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs font-semibold">Cancel</button>
+              </div>
+            </div>` : ''}
+
+          ${cloudSyncCfg.lastSyncedAt || cloudSyncCfg.lastError ? `
+            <div class="text-xs leading-snug space-y-0.5">
+              ${cloudSyncCfg.lastSyncedAt ? `<div class="text-[var(--muted-foreground)]">Last synced: <strong class="text-[var(--foreground)]">${esc(formatRelativeBackupTime(cloudSyncCfg.lastSyncedAt))}</strong>${cloudSyncCfg.pendingPush ? ' · changes pending' : ''}</div>` : ''}
+              ${cloudSyncCfg.lastError ? `<div style="color: var(--cb-expense);">${esc(cloudSyncCfg.lastError)}</div>` : ''}
+            </div>` : ''}
+        </div>
+
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2">
           <div class="text-xs font-bold uppercase tracking-wider text-[var(--muted-foreground)]">Currency</div>
           <select onchange="setCurrency(this.value)" class="w-full px-3 py-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)] text-sm focus:outline-none">
@@ -2212,7 +2507,7 @@
 
           <details class="cb-details border-t border-[var(--border)] pt-2.5" ${hasCreds ? '' : 'open'}>
             <summary class="flex items-center justify-between gap-2 text-xs font-semibold text-[var(--muted-foreground)]">
-              <span>Connection & Advanced</span>
+              <span>Worker Connection & Advanced</span>
               <svg class="w-4 h-4 cb-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
             </summary>
             <div class="pt-2.5 space-y-2">
@@ -2273,7 +2568,7 @@
                 : '';
             })()}
           </div>
-          <p class="text-xs text-[var(--muted-foreground)] leading-snug">Saves as <strong>${esc(BACKUP_FILENAME)}</strong> so you can replace your latest backup in iCloud Drive or AirDrop to Mac.</p>
+          <p class="text-xs text-[var(--muted-foreground)] leading-snug">Saves as <strong>${esc(BACKUP_FILENAME)}</strong> (or drag and drop any <code>.xlsx</code>, <code>.csv</code>, or backup <code>.json</code> onto the window on Mac).</p>
         </div>
 
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 space-y-2.5">
@@ -2288,6 +2583,64 @@
             <button onclick="clearCurrentMonth()" class="py-2 px-2 rounded-xl text-xs font-semibold border border-[var(--border)] hover:bg-[var(--background)]">Zero ${esc(formatMonthShort(selectedMonth))}</button>
             <button onclick="resetAllData()" class="py-2 px-2 rounded-xl text-xs font-semibold text-red-500 border border-red-500/30 hover:bg-red-500/10">Reset All Data</button>
           </div>
+        </div>`;
+    } else if (activeModal === 'syncConflict') {
+      const c = cloudSyncConflict;
+      if (!c) { activeModal = null; root.classList.add('hidden'); setModalScrollLock(false); return; }
+      const localMonths = Object.keys(state.months || {}).length;
+      const remoteMonths = Object.keys(c.remoteState?.months || {}).length;
+      hdr.innerHTML = `
+        <button onclick="closeModal()" class="text-sm font-medium text-[var(--muted-foreground)]">Later</button>
+        <span class="font-bold text-sm">Resolve Sync Conflict</span>
+        <span class="w-10"></span>`;
+      body.innerHTML = `
+        <p class="text-xs text-[var(--muted-foreground)] leading-snug">
+          Both <strong>this device</strong> and your <strong>cloud copy</strong> changed since your last sync. Choose how to reconcile them—a local snapshot is saved first either way.
+        </p>
+        <div class="grid grid-cols-2 gap-2.5 text-xs">
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3 space-y-1">
+            <div class="font-bold">This Device</div>
+            <div class="text-[var(--muted-foreground)] tabular">${localMonths} month${localMonths === 1 ? '' : 's'}</div>
+            <div class="text-[var(--muted-foreground)]">Edited ${esc(formatRelativeBackupTime(backupMeta.lastDirtyAt))}</div>
+          </div>
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3 space-y-1">
+            <div class="font-bold">Cloud (Rev #${esc(c.remoteRev)})</div>
+            <div class="text-[var(--muted-foreground)] tabular">${remoteMonths} month${remoteMonths === 1 ? '' : 's'}</div>
+            <div class="text-[var(--muted-foreground)]">Updated ${esc(formatRelativeBackupTime(c.remoteUpdatedAt))}</div>
+          </div>
+        </div>
+        <div class="space-y-2">
+          <button onclick="resolveSyncConflict('merge')" ${cloudSyncBusy ? 'disabled' : ''} class="w-full py-3 px-4 rounded-2xl text-white font-bold text-sm disabled:opacity-40" style="background: var(--cb-accent);">Merge Both (Recommended)</button>
+          <button onclick="resolveSyncConflict('cloud')" ${cloudSyncBusy ? 'disabled' : ''} class="w-full py-2.5 px-4 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-bold disabled:opacity-40">Keep Cloud Version</button>
+          <button onclick="resolveSyncConflict('local')" ${cloudSyncBusy ? 'disabled' : ''} class="w-full py-2.5 px-4 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-semibold text-[var(--muted-foreground)] disabled:opacity-40">Overwrite Cloud with This Device</button>
+        </div>`;
+    } else if (activeModal === 'shortcuts') {
+      const row = (keys, desc) => `
+        <div class="flex items-center justify-between gap-3 py-2 text-xs">
+          <span class="text-[var(--foreground)] font-medium">${desc}</span>
+          <span class="flex items-center gap-1 shrink-0">${keys.map(k => `<span class="cb-kbd">${esc(k)}</span>`).join('')}</span>
+        </div>`;
+      hdr.innerHTML = `
+        <span class="w-10"></span>
+        <span class="font-bold text-sm">Mac Keyboard Shortcuts</span>
+        <button onclick="closeModal()" class="text-sm font-bold" style="color: var(--cb-accent);">Done</button>`;
+      body.innerHTML = `
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl px-3.5 py-1 divide-y divide-[var(--border)]">
+          ${row(['1', '2', '3', '4'], 'Switch tabs (Budget, Bills, Goals, Overview)')}
+          ${row(['N'], 'Add new budget item')}
+          ${row(['['], 'Previous month')}
+          ${row([']'], 'Next month')}
+          ${row(['T'], 'Jump to current month')}
+          ${row(['H'], 'Show / hide summary balances')}
+          ${row(['⌘', 'S'], 'Sync with cloud now')}
+          ${row(['⌘', 'E'], 'Export JSON backup')}
+          ${row(['⌘', ','], 'Open Settings & Sync')}
+          ${row(['Esc'], 'Close dialog')}
+          ${row(['?'], 'Show this shortcuts guide')}
+        </div>
+        <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-3.5 text-xs text-[var(--muted-foreground)] leading-snug space-y-1">
+          <div class="font-bold text-[var(--foreground)]">Mac Tip: Install in your Dock</div>
+          <div>In Safari on macOS Sonoma+, open <strong>File → Add to Dock</strong> to run ClearBudget in its own standalone Mac window. You can also drag any <code>.xlsx</code>, <code>.csv</code>, or backup <code>.json</code> file directly onto the window to import.</div>
         </div>`;
     }
   }
@@ -2679,9 +3032,7 @@
     render();
   };
 
-  window.handleSpreadsheetUpload = async (event) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
+  async function importSpreadsheetFile(file) {
     if (!file) return;
     const imp = window.ClearBudgetImport;
     if (!imp) { showToast('Importer still loading—try again'); return; }
@@ -2730,6 +3081,12 @@
         : 'Could not read that file. Try exporting it as Excel (.xlsx) or CSV.';
       alert(msg);
     }
+  }
+
+  window.handleSpreadsheetUpload = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    await importSpreadsheetFile(file);
   };
 
   window.toggleTemplateSheet = (index, checked) => {
@@ -2853,9 +3210,13 @@
   function readPlaidInputs() {
     const uEl = document.getElementById('plaid-worker-url');
     const pEl = document.getElementById('plaid-passcode');
+    const suEl = document.getElementById('sync-worker-url');
+    const spEl = document.getElementById('sync-passcode');
     const dEl = document.getElementById('plaid-min-date');
-    if (uEl) plaidCfg.workerUrl = uEl.value.trim();
-    if (pEl) plaidCfg.passcode = pEl.value.trim();
+    const uVal = (uEl && uEl.value.trim()) || (suEl && suEl.value.trim()) || '';
+    const pVal = (pEl && pEl.value.trim()) || (spEl && spEl.value.trim()) || '';
+    if (uEl || suEl) plaidCfg.workerUrl = uVal;
+    if (pEl || spEl) plaidCfg.passcode = pVal;
     if (dEl) plaidCfg.minDate = String(dEl.value || '').trim();
     savePlaidCfg();
   }
@@ -3275,6 +3636,10 @@
     try {
       const status = await window.ClearBudgetPlaid.checkHealth(plaidCfg);
       savePlaidStatus(status);
+      const remoteRev = Number(status?.cloud_sync?.revision) || 0;
+      if (isCloudSyncConfigured() && remoteRev > (Number(cloudSyncCfg.lastRevision) || 0)) {
+        syncCloudNow({ silent: true });
+      }
       render();
       if (activeModal === 'settings') renderModal();
     } catch {}
@@ -3542,8 +3907,27 @@
   window.exportData = async () => {
     const json = JSON.stringify(state, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
+    const isDesktop = window.matchMedia && window.matchMedia('(pointer: fine)').matches;
 
-    if (typeof File === 'function' && navigator.share && navigator.canShare) {
+    if (isDesktop && typeof window.showSaveFilePicker === 'function') {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: BACKUP_FILENAME,
+          types: [{ description: 'ClearBudget Backup (JSON)', accept: { 'application/json': ['.json'] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        markExternalBackupSaved();
+        showToast(`Saved ${handle.name || BACKUP_FILENAME}`);
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        // Fall through to standard download
+      }
+    }
+
+    if (!isDesktop && typeof File === 'function' && navigator.share && navigator.canShare) {
       try {
         const file = new File([blob], BACKUP_FILENAME, { type: 'application/json' });
         if (navigator.canShare({ files: [file] })) {
@@ -3597,21 +3981,27 @@
     const label = formatRelativeBackupTime(snap.savedAt);
     if (!confirm(`Restore your local snapshot from ${label}?`)) return;
     state = migrateState(snap.state);
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    saveState();
     recoveredFromAutoBackup = false;
     activeModal = null;
     showToast('Snapshot restored');
     render();
   };
 
-  window.importData = (event) => {
-    const file = event.target.files?.[0];
+  function importBackupFile(file, { confirmReplace = false } = {}) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result));
         if (!parsed || typeof parsed.months !== 'object') throw new Error('Invalid');
+        if (confirmReplace && hasMeaningfulData(state)) {
+          const monthCount = Object.keys(parsed.months || {}).length;
+          if (!confirm(`Restore "${file.name}" (${monthCount} month${monthCount === 1 ? '' : 's'})? A local snapshot of your current budget will be saved first.`)) {
+            return;
+          }
+        }
+        writeAutoBackupNow();
         state = migrateState(parsed);
         saveState();
         markExternalBackupSaved();
@@ -3623,6 +4013,12 @@
       }
     };
     reader.readAsText(file);
+  }
+
+  window.importData = (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    importBackupFile(file);
   };
 
   window.resetAllData = () => {
@@ -3636,8 +4032,473 @@
     render();
   };
 
+  // --- End-to-End Encrypted Cloud Sync Engine (iPhone <-> Mac) ---
+  function readCloudSyncInputs() {
+    readPlaidInputs();
+    const passEl = document.getElementById('sync-passphrase');
+    if (passEl) cloudSyncCfg.passphrase = passEl.value;
+    saveCloudSyncCfg();
+  }
+
+  function buildEncryptedSyncPayload() {
+    return {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      deviceId: cloudSyncCfg.deviceId,
+      state,
+      plaidSyncedIds: Array.isArray(plaidCfg.syncedIds) ? plaidCfg.syncedIds : [],
+      plaidPrefs: {
+        includePending: Boolean(plaidCfg.includePending),
+        minDate: plaidCfg.minDate || DEFAULT_PLAID_MIN_DATE,
+      },
+    };
+  }
+
+  function applyRemotePayload(decoded, { revision, updatedAt }) {
+    if (!decoded || !decoded.state || typeof decoded.state.months !== 'object') {
+      throw new Error('Decrypted cloud backup is invalid.');
+    }
+    writeAutoBackupNow();
+    state = migrateState(decoded.state);
+    if (Array.isArray(decoded.plaidSyncedIds) && decoded.plaidSyncedIds.length > 0) {
+      plaidCfg.syncedIds = [...new Set([...(plaidCfg.syncedIds || []), ...decoded.plaidSyncedIds])];
+    }
+    if (decoded.plaidPrefs && typeof decoded.plaidPrefs === 'object') {
+      if (typeof decoded.plaidPrefs.includePending === 'boolean') plaidCfg.includePending = decoded.plaidPrefs.includePending;
+      if (typeof decoded.plaidPrefs.minDate === 'string' && decoded.plaidPrefs.minDate) plaidCfg.minDate = decoded.plaidPrefs.minDate;
+    }
+    savePlaidCfg();
+    cloudSyncCfg.lastRevision = Number(revision) || 1;
+    cloudSyncCfg.lastSyncedAt = updatedAt || new Date().toISOString();
+    cloudSyncCfg.pendingPush = false;
+    cloudSyncCfg.lastError = null;
+    cloudSyncConflict = null;
+    saveCloudSyncCfg();
+    saveState({ skipCloudPush: true });
+    if (!state.months[selectedMonth] && Object.keys(state.months).length > 0 && selectedMonth !== currentMonthKey()) {
+      selectedMonth = Object.keys(state.months).sort().pop();
+    }
+  }
+
+  function formatSyncError(err) {
+    if (!err) return 'Cloud sync failed';
+    if (err.status === 404) {
+      return 'Update your Cloudflare Worker (worker/plaid-sync.js) to enable encrypted Cloud Sync.';
+    }
+    return err.message || 'Cloud sync failed';
+  }
+
+  function scheduleCloudPush() {
+    if (!isCloudSyncConfigured()) return;
+    if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+    cloudSyncTimer = setTimeout(() => {
+      cloudSyncTimer = null;
+      if (isCloudSyncConfigured() && cloudSyncCfg.pendingPush && !cloudSyncConflict && navigator.onLine !== false) {
+        pushCloudSync({ silent: true });
+      }
+    }, 2000);
+  }
+
+  async function pushCloudSync({ force = false, silent = true, keepalive = false } = {}) {
+    if (!isCloudSyncConfigured() || !window.ClearBudgetCloudSync) return false;
+    if (cloudSyncBusy) return false;
+    if (navigator.onLine === false) {
+      updateSyncIndicators();
+      return false;
+    }
+    cloudSyncBusy = true;
+    updateSyncIndicators();
+    if (activeModal === 'settings') renderModal();
+    try {
+      const payload = buildEncryptedSyncPayload();
+      const envelope = await window.ClearBudgetCloudSync.encryptPayload(payload, cloudSyncCfg.passphrase);
+      const res = await window.ClearBudgetCloudSync.pushState(plaidCfg, {
+        baseRevision: cloudSyncCfg.lastRevision,
+        deviceId: cloudSyncCfg.deviceId,
+        envelope,
+        force,
+        keepalive,
+      });
+      if (res.conflict) {
+        const decoded = await window.ClearBudgetCloudSync.decryptPayload(res.envelope, cloudSyncCfg.passphrase);
+        cloudSyncConflict = {
+          remoteRev: res.revision,
+          remoteUpdatedAt: res.updated_at,
+          remoteDeviceId: res.device_id,
+          remoteState: migrateState(decoded.state),
+          remotePlaidSyncedIds: Array.isArray(decoded.plaidSyncedIds) ? decoded.plaidSyncedIds : [],
+          remotePlaidPrefs: decoded.plaidPrefs || null,
+        };
+        cloudSyncCfg.lastError = null;
+        saveCloudSyncCfg();
+        if (!silent) activeModal = 'syncConflict';
+        render();
+        return false;
+      }
+      cloudSyncCfg.lastRevision = res.revision;
+      cloudSyncCfg.lastSyncedAt = res.updated_at;
+      cloudSyncCfg.pendingPush = false;
+      cloudSyncCfg.lastError = null;
+      cloudSyncConflict = null;
+      saveCloudSyncCfg();
+      if (!silent) showToast('Encrypted sync saved');
+      return true;
+    } catch (err) {
+      const msg = formatSyncError(err);
+      cloudSyncCfg.lastError = msg;
+      saveCloudSyncCfg();
+      if (!silent) alert(msg);
+      return false;
+    } finally {
+      cloudSyncBusy = false;
+      updateSyncIndicators();
+      if (activeModal === 'settings' || activeModal === 'syncConflict') renderModal();
+    }
+  }
+
+  async function pullCloudSync({ silent = true, forceApply = false } = {}) {
+    if (!isCloudSyncConfigured() || !window.ClearBudgetCloudSync) return false;
+    if (cloudSyncBusy) return false;
+    if (navigator.onLine === false) {
+      updateSyncIndicators();
+      return false;
+    }
+    cloudSyncBusy = true;
+    updateSyncIndicators();
+    if (activeModal === 'settings') renderModal();
+    try {
+      const res = await window.ClearBudgetCloudSync.pullState(plaidCfg);
+      if (!res.exists) {
+        cloudSyncBusy = false;
+        if (hasMeaningfulData(state)) {
+          return pushCloudSync({ force: true, silent });
+        }
+        cloudSyncCfg.lastError = null;
+        cloudSyncCfg.lastSyncedAt = new Date().toISOString();
+        saveCloudSyncCfg();
+        if (!silent) showToast('Cloud sync ready');
+        updateSyncIndicators();
+        if (activeModal === 'settings') renderModal();
+        return true;
+      }
+
+      const remoteRev = Number(res.revision) || 1;
+      const localRev = Number(cloudSyncCfg.lastRevision) || 0;
+      if (!forceApply && remoteRev <= localRev) {
+        cloudSyncCfg.lastError = null;
+        cloudSyncCfg.lastSyncedAt = new Date().toISOString();
+        saveCloudSyncCfg();
+        cloudSyncBusy = false;
+        if (cloudSyncCfg.pendingPush) {
+          return pushCloudSync({ silent });
+        }
+        if (!silent) showToast('Already up to date');
+        updateSyncIndicators();
+        if (activeModal === 'settings') renderModal();
+        return true;
+      }
+
+      const decoded = await window.ClearBudgetCloudSync.decryptPayload(res.envelope, cloudSyncCfg.passphrase);
+      if (!forceApply && cloudSyncCfg.pendingPush && hasMeaningfulData(state)) {
+        cloudSyncConflict = {
+          remoteRev,
+          remoteUpdatedAt: res.updated_at,
+          remoteDeviceId: res.device_id,
+          remoteState: migrateState(decoded.state),
+          remotePlaidSyncedIds: Array.isArray(decoded.plaidSyncedIds) ? decoded.plaidSyncedIds : [],
+          remotePlaidPrefs: decoded.plaidPrefs || null,
+        };
+        cloudSyncCfg.lastError = null;
+        saveCloudSyncCfg();
+        if (!silent) activeModal = 'syncConflict';
+        render();
+        return false;
+      }
+
+      applyRemotePayload(decoded, { revision: remoteRev, updatedAt: res.updated_at });
+      render();
+      if (!silent) showToast('Synced from cloud');
+      return true;
+    } catch (err) {
+      const msg = formatSyncError(err);
+      cloudSyncCfg.lastError = msg;
+      saveCloudSyncCfg();
+      if (!silent) alert(msg);
+      return false;
+    } finally {
+      cloudSyncBusy = false;
+      updateSyncIndicators();
+      if (activeModal === 'settings' || activeModal === 'syncConflict') renderModal();
+    }
+  }
+
+  let lastAutoSyncAt = 0;
+  window.syncCloudNow = async ({ silent = false } = {}) => {
+    if (!isCloudSyncConfigured()) {
+      if (!silent) openSettings();
+      return false;
+    }
+    if (silent && Date.now() - lastAutoSyncAt < 8000) return false;
+    lastAutoSyncAt = Date.now();
+    return pullCloudSync({ silent });
+  };
+
+  window.saveAndEnableCloudSync = async () => {
+    readCloudSyncInputs();
+    if (!window.ClearBudgetCloudSync) { showToast('Sync module still loading'); return; }
+    if (!plaidCfg.workerUrl || !plaidCfg.passcode) {
+      alert('Enter your Worker URL and Worker App Passcode first.');
+      return;
+    }
+    if (!cloudSyncCfg.passphrase || cloudSyncCfg.passphrase.length < 6) {
+      alert('Choose a Sync Encryption Passphrase (at least 6 characters). Save it in Apple Passwords—Cloudflare never sees it.');
+      return;
+    }
+    cloudSyncCfg.enabled = true;
+    cloudSyncCfg.lastError = null;
+    if (cloudSyncCfg.lastRevision === 0 && hasMeaningfulData(state)) {
+      cloudSyncCfg.pendingPush = true;
+    }
+    saveCloudSyncCfg();
+    updateSyncIndicators();
+    await pullCloudSync({ silent: false });
+  };
+
+  window.disableCloudSync = () => {
+    if (!confirm('Turn off automatic Cloud Sync on this device? Your local budget stays safe on this device.')) return;
+    if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
+    cloudSyncCfg.enabled = false;
+    cloudSyncCfg.pendingPush = false;
+    cloudSyncCfg.lastError = null;
+    cloudSyncConflict = null;
+    saveCloudSyncCfg();
+    showToast('Cloud sync turned off');
+    render();
+  };
+
+  window.toggleSetupPasteBox = () => {
+    showSetupPasteBox = !showSetupPasteBox;
+    renderModal();
+    if (showSetupPasteBox) {
+      setTimeout(() => document.getElementById('sync-setup-code')?.focus(), 50);
+    }
+  };
+
+  window.copySyncSetupCode = async () => {
+    readCloudSyncInputs();
+    if (!window.ClearBudgetCloudSync) return;
+    try {
+      const code = window.ClearBudgetCloudSync.encodeSetupBundle({
+        workerUrl: plaidCfg.workerUrl,
+        passcode: plaidCfg.passcode,
+        passphrase: cloudSyncCfg.passphrase,
+      });
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(code);
+        showToast('Setup Code copied — paste on your Mac!');
+      } else {
+        prompt('Copy this Setup Code and paste it on your other device:', code);
+      }
+    } catch (err) {
+      alert(err.message || 'Could not create Setup Code');
+    }
+  };
+
+  window.applySyncSetupCode = async () => {
+    const raw = document.getElementById('sync-setup-code')?.value || '';
+    if (!raw.trim()) { showToast('Paste your Setup Code first'); return; }
+    if (!window.ClearBudgetCloudSync) return;
+    try {
+      const creds = window.ClearBudgetCloudSync.decodeSetupBundle(raw);
+      plaidCfg.workerUrl = creds.workerUrl;
+      plaidCfg.passcode = creds.passcode;
+      savePlaidCfg();
+      cloudSyncCfg.passphrase = creds.passphrase;
+      cloudSyncCfg.enabled = true;
+      cloudSyncCfg.lastRevision = 0;
+      cloudSyncCfg.pendingPush = false;
+      cloudSyncCfg.lastError = null;
+      saveCloudSyncCfg();
+      showSetupPasteBox = false;
+      const ok = await pullCloudSync({ silent: false, forceApply: !hasMeaningfulData(state) });
+      if (ok && activeModal === 'settings') {
+        activeModal = null;
+        render();
+      }
+    } catch (err) {
+      alert(err.message || 'Invalid Setup Code');
+    }
+  };
+
+  window.openSyncConflictModal = () => {
+    if (!cloudSyncConflict) return;
+    activeModal = 'syncConflict';
+    renderModal();
+  };
+
+  window.resolveSyncConflict = async (choice) => {
+    const c = cloudSyncConflict;
+    if (!c || !window.ClearBudgetCloudSync) return;
+    writeAutoBackupNow();
+    if (choice === 'cloud') {
+      applyRemotePayload({
+        state: c.remoteState,
+        plaidSyncedIds: c.remotePlaidSyncedIds,
+        plaidPrefs: c.remotePlaidPrefs,
+      }, { revision: c.remoteRev, updatedAt: c.remoteUpdatedAt });
+      activeModal = null;
+      showToast('Kept cloud budget');
+      render();
+      return;
+    }
+    if (choice === 'merge') {
+      state = migrateState(window.ClearBudgetCloudSync.mergeStates(state, c.remoteState));
+      plaidCfg.syncedIds = [...new Set([...(plaidCfg.syncedIds || []), ...(c.remotePlaidSyncedIds || [])])];
+      savePlaidCfg();
+      saveState({ skipCloudPush: true });
+    }
+    cloudSyncCfg.lastRevision = c.remoteRev;
+    cloudSyncCfg.pendingPush = true;
+    cloudSyncConflict = null;
+    saveCloudSyncCfg();
+    const ok = await pushCloudSync({ force: true, silent: false });
+    if (ok) {
+      activeModal = null;
+      showToast(choice === 'merge' ? 'Merged & synced!' : 'Updated cloud with this device');
+      render();
+    }
+  };
+
+  window.openShortcutsModal = () => {
+    activeModal = 'shortcuts';
+    renderModal();
+  };
+
+  // --- Mac Keyboard Shortcuts & Desktop Interactions ---
+  function isEditableTarget(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    const meta = e.metaKey || e.ctrlKey;
+
+    if (e.key === 'Escape' && activeModal) {
+      e.preventDefault();
+      closeModal();
+      return;
+    }
+
+    if (meta && e.key === ',') {
+      e.preventDefault();
+      openSettings();
+      return;
+    }
+
+    if (meta && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (isCloudSyncConfigured()) syncCloudNow({ silent: false });
+      else exportData();
+      return;
+    }
+
+    if (meta && e.key.toLowerCase() === 'e') {
+      e.preventDefault();
+      exportData();
+      return;
+    }
+
+    if (meta || e.altKey || isEditableTarget(e.target) || activeModal) return;
+
+    if (e.key === '1') { e.preventDefault(); switchTab('budget'); }
+    else if (e.key === '2') { e.preventDefault(); switchTab('bills'); }
+    else if (e.key === '3') { e.preventDefault(); switchTab('goals'); }
+    else if (e.key === '4') { e.preventDefault(); switchTab('months'); }
+    else if (e.key === '[') { e.preventDefault(); changeMonth(-1); }
+    else if (e.key === ']') { e.preventDefault(); changeMonth(1); }
+    else if (e.key.toLowerCase() === 't') { e.preventDefault(); jumpToCurrentMonth(); }
+    else if (e.key.toLowerCase() === 'h') { e.preventDefault(); toggleSummaryBalance(); }
+    else if (e.key.toLowerCase() === 'n') { e.preventDefault(); openAddItem(filterType === 'income' ? 'income' : 'expense'); }
+    else if (e.key === '?') { e.preventDefault(); openShortcutsModal(); }
+  });
+
+  // Click outside modal sheet to dismiss (Mac & Desktop UX)
+  const modalRootEl = document.getElementById('modal-root');
+  modalRootEl?.addEventListener('click', (e) => {
+    if (e.target === modalRootEl && activeModal) {
+      closeModal();
+    }
+  });
+
+  // Mac Finder Drag & Drop Import (Excel, CSV, or ClearBudget JSON Backup)
+  let dragDepth = 0;
+  const dropOverlay = document.getElementById('drop-overlay');
+  function hasDraggedFiles(e) {
+    return Array.from(e.dataTransfer?.types || []).includes('Files');
+  }
+  window.addEventListener('dragenter', (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    dropOverlay?.classList.remove('hidden');
+  });
+  window.addEventListener('dragover', (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!hasDraggedFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropOverlay?.classList.add('hidden');
+  });
+  window.addEventListener('drop', (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay?.classList.add('hidden');
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    if (/\.json$/i.test(file.name) || file.type === 'application/json') {
+      importBackupFile(file, { confirmReplace: true });
+    } else {
+      importSpreadsheetFile(file);
+    }
+  });
+
+  // Keep header title crisp if resizing Mac window across sidebar breakpoint
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(min-width: 900px)');
+    const onMqChange = () => renderHeader();
+    if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onMqChange);
+  }
+
+  // Cloud Sync lifecycle listeners (auto-pull on open/focus/reconnect, auto-flush on hide)
+  if (isCloudSyncConfigured()) {
+    setTimeout(() => syncCloudNow({ silent: true }), 450);
+  }
+  window.addEventListener('focus', () => {
+    if (isCloudSyncConfigured()) syncCloudNow({ silent: true });
+  });
+  window.addEventListener('online', () => {
+    updateSyncIndicators();
+    if (isCloudSyncConfigured()) syncCloudNow({ silent: true });
+  });
+  window.addEventListener('offline', () => {
+    updateSyncIndicators();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!isCloudSyncConfigured()) return;
+    if (document.visibilityState === 'visible') {
+      syncCloudNow({ silent: true });
+    } else if (document.visibilityState === 'hidden' && cloudSyncCfg.pendingPush && !cloudSyncConflict) {
+      pushCloudSync({ silent: true, keepalive: true });
+    }
+  });
+
   // Prevent iOS rubber-band dragging on the backdrop/header from scrolling the main page
-  document.getElementById('modal-root')?.addEventListener('touchmove', (e) => {
+  modalRootEl?.addEventListener('touchmove', (e) => {
     if (!e.target.closest('#modal-body')) {
       e.preventDefault();
     }

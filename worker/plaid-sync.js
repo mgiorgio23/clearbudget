@@ -1,18 +1,20 @@
 /**
- * ClearBudget — Plaid Sync Backend (Cloudflare Worker)
+ * ClearBudget — Chase (Plaid) & Encrypted Cloud Sync Backend (Cloudflare Worker)
  *
  * Single-file ES module — paste directly into Cloudflare Workers Dashboard!
  *
  * Required KV Namespace Binding:
- *   PLAID_KV   -> your Cloudflare KV namespace (stores access_token & sync cursor)
+ *   PLAID_KV   -> your Cloudflare KV namespace (stores Plaid token/cursor & encrypted budget sync)
  *
  * Required Encrypted Secrets (Settings -> Variables and Secrets):
- *   PLAID_CLIENT_ID  -> from Plaid Dashboard (Developers -> Keys)
- *   PLAID_SECRET     -> from Plaid Dashboard (Production secret for Trial plan)
  *   APP_PASSCODE     -> a strong random passcode you pick (only you know it)
  *
+ * Optional Encrypted Secrets (only required for Chase / Plaid Sync):
+ *   PLAID_CLIENT_ID  -> from Plaid Dashboard (Developers -> Keys)
+ *   PLAID_SECRET     -> from Plaid Dashboard (Production secret for Trial plan)
+ *
  * Optional Plaintext Variables:
- *   ALLOWED_ORIGIN   -> defaults to "https://mgiorgio23.github.io"
+ *   ALLOWED_ORIGIN   -> defaults to "https://mgiorgio23.github.io" (comma-separated for multiple)
  *   PLAID_ENV        -> "production" (default) or "sandbox"
  *   INCLUDE_PENDING  -> "true" to let daily cron queue pending charges (default "false")
  *   ENABLE_REFRESH   -> "true" (default, free on Plaid Trial) calls /transactions/refresh
@@ -26,7 +28,9 @@
 const DEFAULT_ORIGIN = 'https://mgiorgio23.github.io';
 const KV_ITEM_KEY = 'active_item_v1';
 const KV_QUEUE_KEY = 'pending_queue_v1';
+const KV_SYNC_KEY = 'budget_sync_v1';
 const MAX_QUEUE_ITEMS = 1000;
+const MAX_SYNC_BYTES = 5 * 1024 * 1024;
 const REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
 
 function plaidBaseUrl(env) {
@@ -35,10 +39,17 @@ function plaidBaseUrl(env) {
   return 'https://production.plaid.com';
 }
 
+function allowedOrigins(env) {
+  return String(env.ALLOWED_ORIGIN || DEFAULT_ORIGIN)
+    .split(',')
+    .map(o => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
 function corsHeaders(request, env) {
-  const allowed = String(env.ALLOWED_ORIGIN || DEFAULT_ORIGIN).replace(/\/+$/, '');
+  const allowed = allowedOrigins(env);
   const reqOrigin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
-  const allowOrigin = reqOrigin === allowed ? reqOrigin : allowed;
+  const allowOrigin = allowed.includes(reqOrigin) ? reqOrigin : (allowed[0] || DEFAULT_ORIGIN);
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -205,15 +216,41 @@ function normalizeRecurringStream(stream, type) {
 function validateRedirectUri(raw, env) {
   if (!raw || typeof raw !== 'string') return undefined;
   try {
-    const allowed = new URL(String(env.ALLOWED_ORIGIN || DEFAULT_ORIGIN));
+    const allowed = new Set(allowedOrigins(env));
     const parsed = new URL(raw);
-    if (parsed.protocol === 'https:' && parsed.origin === allowed.origin) {
+    if (parsed.protocol === 'https:' && allowed.has(parsed.origin)) {
       return `${parsed.origin}${parsed.pathname}`;
     }
   } catch {
     return undefined;
   }
   return undefined;
+}
+
+async function readBudgetSync(env) {
+  const stored = await env.PLAID_KV.get(KV_SYNC_KEY, 'json');
+  if (stored && typeof stored === 'object' && stored.envelope && typeof stored.envelope === 'object') {
+    return {
+      revision: Number(stored.revision) || 1,
+      updated_at: typeof stored.updated_at === 'string' ? stored.updated_at : null,
+      device_id: typeof stored.device_id === 'string' ? stored.device_id : null,
+      envelope: stored.envelope,
+    };
+  }
+  return null;
+}
+
+function validateEncryptedEnvelope(envObj) {
+  if (!envObj || typeof envObj !== 'object') return false;
+  if (envObj.v !== 1) return false;
+  if (envObj.alg !== 'AES-GCM') return false;
+  if (envObj.kdf !== 'PBKDF2-SHA256') return false;
+  const iter = Number(envObj.iter);
+  if (!Number.isFinite(iter) || iter < 100000 || iter > 2000000) return false;
+  if (typeof envObj.salt !== 'string' || envObj.salt.length < 16 || envObj.salt.length > 128) return false;
+  if (typeof envObj.iv !== 'string' || envObj.iv.length < 12 || envObj.iv.length > 64) return false;
+  if (typeof envObj.ct !== 'string' || envObj.ct.length < 16) return false;
+  return true;
 }
 
 async function readQueue(env) {
@@ -358,9 +395,9 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
-    if (!env.PLAID_CLIENT_ID || !env.PLAID_SECRET || !env.APP_PASSCODE || !env.PLAID_KV) {
+    if (!env.APP_PASSCODE || !env.PLAID_KV) {
       return jsonResponse(
-        { error: 'Worker missing configuration. Check PLAID_CLIENT_ID, PLAID_SECRET, APP_PASSCODE secrets and PLAID_KV binding.' },
+        { error: 'Worker missing configuration. Check APP_PASSCODE secret and PLAID_KV binding.' },
         500, request, env
       );
     }
@@ -370,20 +407,103 @@ export default {
     }
 
     try {
-      // GET /health — check connection, status & queued daily-sync count
+      // GET /health — check connection, Plaid status & encrypted Cloud Sync metadata
       if (path === '/health' && request.method === 'GET') {
-        const stored = await env.PLAID_KV.get(KV_ITEM_KEY, 'json');
-        const queue = await readQueue(env);
+        const [stored, queue, syncRec] = await Promise.all([
+          env.PLAID_KV.get(KV_ITEM_KEY, 'json'),
+          readQueue(env),
+          readBudgetSync(env),
+        ]);
         return jsonResponse({
           ok: true,
           env: String(env.PLAID_ENV || 'production').toLowerCase(),
+          plaid_configured: Boolean(env.PLAID_CLIENT_ID && env.PLAID_SECRET),
           linked: !!(stored && stored.access_token),
           institution: stored?.institution_name || null,
           last_sync: stored?.last_sync || null,
           queued_count: queue.transactions.length,
           last_cron_sync: queue.last_cron_sync,
           last_cron_error: queue.last_cron_error,
+          cloud_sync: {
+            has_data: Boolean(syncRec),
+            revision: syncRec ? syncRec.revision : 0,
+            updated_at: syncRec ? syncRec.updated_at : null,
+            device_id: syncRec ? syncRec.device_id : null,
+            encrypted: true,
+          },
         }, 200, request, env);
+      }
+
+      // GET /budget/state — returns the client-encrypted budget envelope (Worker never sees plaintext)
+      if (path === '/budget/state' && request.method === 'GET') {
+        const syncRec = await readBudgetSync(env);
+        if (!syncRec) {
+          return jsonResponse({
+            ok: true,
+            exists: false,
+            revision: 0,
+            updated_at: null,
+            device_id: null,
+            envelope: null,
+          }, 200, request, env);
+        }
+        return jsonResponse({
+          ok: true,
+          exists: true,
+          revision: syncRec.revision,
+          updated_at: syncRec.updated_at,
+          device_id: syncRec.device_id,
+          envelope: syncRec.envelope,
+        }, 200, request, env);
+      }
+
+      // POST /budget/state — stores an encrypted budget envelope with optimistic revision conflict checking
+      if (path === '/budget/state' && request.method === 'POST') {
+        const rawText = await request.text();
+        if (rawText.length > MAX_SYNC_BYTES) {
+          return jsonResponse({ error: 'Encrypted budget payload is too large.' }, 413, request, env);
+        }
+        let body = null;
+        try { body = JSON.parse(rawText); } catch { body = null; }
+        if (!body || !validateEncryptedEnvelope(body.envelope)) {
+          return jsonResponse({ error: 'Invalid encrypted sync envelope.' }, 400, request, env);
+        }
+        const existing = await readBudgetSync(env);
+        const baseRev = Number(body.base_revision) || 0;
+        const force = Boolean(body.force);
+        if (existing && !force && baseRev !== existing.revision) {
+          return jsonResponse({
+            error: 'Budget was updated on another device.',
+            conflict: true,
+            revision: existing.revision,
+            updated_at: existing.updated_at,
+            device_id: existing.device_id,
+            envelope: existing.envelope,
+          }, 409, request, env);
+        }
+        const nextRev = existing ? existing.revision + 1 : 1;
+        const updatedAt = new Date().toISOString();
+        const deviceId = typeof body.device_id === 'string' ? body.device_id.slice(0, 64) : null;
+        await env.PLAID_KV.put(KV_SYNC_KEY, JSON.stringify({
+          revision: nextRev,
+          updated_at: updatedAt,
+          device_id: deviceId,
+          envelope: body.envelope,
+        }));
+        return jsonResponse({
+          ok: true,
+          revision: nextRev,
+          updated_at: updatedAt,
+          device_id: deviceId,
+        }, 200, request, env);
+      }
+
+      // Plaid-specific routes below require PLAID_CLIENT_ID and PLAID_SECRET
+      if (!env.PLAID_CLIENT_ID || !env.PLAID_SECRET) {
+        return jsonResponse(
+          { error: 'Chase Sync is not configured on this Worker. Add PLAID_CLIENT_ID and PLAID_SECRET secrets in Cloudflare.' },
+          500, request, env
+        );
       }
 
       // POST /link-token — creates a Plaid Link token (supports update mode to avoid burning Trial slots)

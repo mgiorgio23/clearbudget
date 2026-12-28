@@ -1,11 +1,13 @@
 {
+  "id": "./",
   "name": "ClearBudget — Monthly Budget",
   "short_name": "ClearBudget",
-  "description": "Fast, private, offline-ready monthly budgeting tracker with editable +/- math fields.",
+  "description": "Fast, private, offline-ready monthly budgeting tracker for iPhone and Mac with end-to-end encrypted sync.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "portrait",
+  "orientation": "any",
+  "categories": ["finance", "productivity"],
   "background_color": "#000000",
   "theme_color": "#0f766e",
   "icons": [

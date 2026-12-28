@@ -1,4 +1,4 @@
-const CACHE_NAME = 'clearbudget-pwa-v25';
+const CACHE_NAME = 'clearbudget-pwa-v26';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const ASSETS = [
   ...CORE_ASSETS,
   './spreadsheet-import.js',
   './plaid-client.js',
+  './cloud-sync.js',
   './manifest.webmanifest',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',

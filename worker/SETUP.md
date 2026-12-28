@@ -62,3 +62,14 @@ Because ClearBudget stores your budget on your phone, the cron job pulls new Cha
 
 > **Transactions Refresh:** On the free **Plaid Trial** plan, this Worker automatically triggers `/transactions/refresh` (max once every 5 minutes) to ask Chase for fresh updates ahead of your next sync. If you ever upgrade to a **paid** Plaid plan in the future, add the plaintext variable `ENABLE_REFRESH = false` in Cloudflare since paid plans bill per refresh request.
 
+## 7. Optional: End-to-End Encrypted iPhone ↔ Mac Cloud Sync (Free)
+The exact same Cloudflare Worker also powers automatic **iPhone ↔ Mac sync** using your `PLAID_KV` namespace (and works even without Plaid secrets—only `APP_PASSCODE` and `PLAID_KV` are required!).
+
+- **Zero-knowledge privacy:** Your budget is encrypted locally in Safari/Chrome using **AES-256-GCM** (`PBKDF2-SHA256`, 210,000 iterations) before upload. Your **Sync Encryption Passphrase** never leaves your devices, so Cloudflare only ever stores unreadable ciphertext.
+- **1-minute setup:**
+  1. In Cloudflare, update your `clearbudget-plaid` Worker with the latest **[`worker/plaid-sync.js`](./plaid-sync.js)** and click **Deploy**.
+  2. On your **iPhone**, open ClearBudget → **Settings → Check for Update (Keeps Data)**, then under **iPhone ↔ Mac Cloud Sync** enter a **Sync Encryption Passphrase** (6+ characters, save in Apple Passwords) and tap **Enable & Sync**.
+  3. Tap **Copy Setup Code** on your iPhone.
+  4. On your **Mac**, open **[https://mgiorgio23.github.io/clearbudget/](https://mgiorgio23.github.io/clearbudget/)** (and optionally **File → Add to Dock** in Safari), open **Settings → Paste Setup Code**, paste (`⌘V`), and click **Connect & Pull**.
+
+
